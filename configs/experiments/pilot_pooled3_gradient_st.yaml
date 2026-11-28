@@ -1,0 +1,6 @@
+name: pilot_pooled3_gradient_st
+data: era5_5p6deg
+model: spheridiff_pooled3_gradient_st
+train: pilot_25k
+evaluation: pilot
+seed: 42

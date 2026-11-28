@@ -36,6 +36,8 @@ POOLED_FIXES_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_pooled_fixes.
 NOISE_COEFF_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_pooled_noise_coeff.ipynb"
 LOCAL_HYBRID_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_local_hybrid.ipynb"
 CHANNEL_MIXING_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_channel_mixing.ipynb"
+GRADIENT_MIXING_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_gradient_mixing.ipynb"
+GRADIENT_SPACE_TIME_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_gradient_space_time.ipynb"
 WIND_25K_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_wind_25k.ipynb"
 RANK_NOTEBOOK = PROJECT_ROOT / "notebooks" / "colab_pilot_l31_rank128.ipynb"
 NOTEBOOKS = [
@@ -274,6 +276,39 @@ def test_channel_mixing_notebook_runs_its_one_variant_in_one_queue():
     for prefix in ("pilot", "finetune"):
         assert (CONFIG_ROOT / "experiments" / f"{prefix}_pooled3_channel.yaml").exists()
     assert "channel_mixing_results.zip" in source and "DEADLINE" not in source
+
+
+def test_gradient_space_time_notebook_runs_three_variants_on_two_gpus():
+    source = notebook_source(GRADIENT_SPACE_TIME_NOTEBOOK)
+    assert 'FIRST_GPU_VARIANTS = ["pooled3_gradient", "pooled3_gradient_st"]' in source
+    assert 'SECOND_GPU_VARIANTS = ["pooled3_channel_st"]' in source
+    assert "PLACEMENT = [(0, queue(FIRST_GPU_VARIANTS)), (1, queue(SECOND_GPU_VARIANTS))]" in source
+    assert "gradient_space_time_results.zip" in source and "DEADLINE" not in source
+    for variant in ("pooled3_gradient", "pooled3_channel_st", "pooled3_gradient_st"):
+        for prefix in ("pilot", "finetune"):
+            new, reference = load_experiment(f"{prefix}_{variant}"), load_experiment(f"{prefix}_pooled3_channel")
+            assert (new.data, new.train, new.evaluation, new.seed, new.adaptation) == (
+                reference.data,
+                reference.train,
+                reference.evaluation,
+                reference.seed,
+                reference.adaptation,
+            )
+
+
+def test_gradient_mixing_notebook_uses_the_settings_of_the_channel_mixing_run():
+    source = notebook_source(GRADIENT_MIXING_NOTEBOOK)
+    assert 'VARIANTS = ["pooled3_gradient"]' in source and "PLACEMENT = [(0, queue(VARIANTS))]" in source
+    assert "gradient_mixing_results.zip" in source and "DEADLINE" not in source
+    for prefix in ("pilot", "finetune"):
+        new, reference = load_experiment(f"{prefix}_pooled3_gradient"), load_experiment(f"{prefix}_pooled3_channel")
+        assert (new.data, new.train, new.evaluation, new.seed, new.adaptation) == (
+            reference.data,
+            reference.train,
+            reference.evaluation,
+            reference.seed,
+            reference.adaptation,
+        )
 
 
 def test_wind_25k_notebook_runs_one_size_per_gpu():

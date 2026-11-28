@@ -41,6 +41,8 @@ class MatrixTransform(nn.Module):
         self.coefficients = synthesis.shape[0]
         self.height = grid.height
         self.width = grid.width
+        self.latitudes = np.asarray(grid.latitudes, dtype=np.float64)
+        self.longitudes = np.asarray(grid.longitudes, dtype=np.float64)
         self.noise_variance = noise_variance
         self.register_buffer("analysis", torch.tensor(analysis, dtype=torch.float32), persistent=False)
         synthesis = torch.tensor(np.ascontiguousarray(synthesis), dtype=torch.float32)

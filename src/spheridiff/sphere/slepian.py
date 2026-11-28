@@ -104,6 +104,26 @@ def reproducing_kernel(first, second, degrees):
     return total
 
 
+def reproducing_kernel_slope(cosines, degrees):
+    previous, current = np.ones_like(cosines), cosines.copy()
+    slopes = [np.zeros_like(cosines), np.ones_like(cosines)]
+    total = 3.0 * slopes[1] / (4.0 * math.pi)
+    for degree in range(2, degrees):
+        slope = slopes[-2] + (2 * degree - 1) * current
+        previous, current = current, ((2 * degree - 1) * cosines * current - (degree - 1) * previous) / degree
+        slopes = [slopes[-1], slope]
+        total += slope * ((2 * degree + 1) / (4.0 * math.pi))
+    return total
+
+
+def tangent_frames(latitudes, longitudes):
+    lat, lon = np.meshgrid(np.radians(latitudes), np.radians(longitudes), indexing="ij")
+    lat, lon = lat.ravel(), lon.ravel()
+    east = np.stack([-np.sin(lon), np.cos(lon), np.zeros_like(lon)], axis=-1)
+    north = np.stack([-np.sin(lat) * np.cos(lon), -np.sin(lat) * np.sin(lon), np.cos(lat)], axis=-1)
+    return east, north
+
+
 def box_quadrature(latitude_bounds, longitude_bounds, points):
     latitudes, latitude_weights = gauss_nodes(latitude_bounds, points)
     longitudes, longitude_weights = gauss_nodes(longitude_bounds, points)
@@ -145,6 +165,14 @@ class KernelSlepianTransform(MatrixTransform):
         degrees = math.isqrt(count)
         harmonics = real_harmonics(self.quadrature_latitudes, self.quadrature_longitudes, degrees)
         return torch.tensor(harmonics.T @ self.weights, dtype=torch.float32)
+
+    def gradients_at(self, latitudes, longitudes):
+        cosines = np.clip(grid_vectors(latitudes, longitudes) @ self.nodes.T, -1.0, 1.0)
+        slope = reproducing_kernel_slope(cosines, self.bandlimit)
+        east, north = tangent_frames(latitudes, longitudes)
+        east_gradient = (slope * (east @ self.nodes.T)) @ self.weights
+        north_gradient = (slope * (north @ self.nodes.T)) @ self.weights
+        return east_gradient, north_gradient
 
     def degree_blocks(self):
         legendre = normalised_legendre(self.degrees, np.sin(np.radians(self.quadrature_latitudes)))

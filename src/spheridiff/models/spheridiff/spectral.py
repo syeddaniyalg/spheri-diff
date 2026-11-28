@@ -7,15 +7,27 @@ class SpectralStage(nn.Module):
     def __init__(self, transform):
         super().__init__()
         self.transform = transform
+        self.space_time = None
 
     half_precision = False
 
-    def forward(self, values):
+    def synthesise(self, coefficients):
+        return self.transform.synthesise_points(coefficients)
+
+    def mix_all(self, coefficients, levels):
+        mixed = self.mix(coefficients)
+        if self.space_time is None:
+            return mixed
+        count = coefficients.shape[-2]
+        coupled = mixed[..., :count, :] + self.space_time(coefficients, levels).to(mixed.dtype)
+        return torch.cat([coupled, mixed[..., count:, :]], dim=-2)
+
+    def forward(self, values, levels=None):
         if self.half_precision:
-            return self.transform.synthesise_points(self.mix(self.transform.analyse_points(values)))
+            return self.synthesise(self.mix_all(self.transform.analyse_points(values), levels))
         with torch.autocast(device_type=values.device.type, enabled=False):
             coefficients = self.transform.analyse_points(values.float())
-            return self.transform.synthesise_points(self.mix(coefficients))
+            return self.synthesise(self.mix_all(coefficients, levels))
 
 
 class SpectralMixing(SpectralStage):

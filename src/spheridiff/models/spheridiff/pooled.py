@@ -26,6 +26,9 @@ class PooledConfig:
     spherical_convolution: bool = False
     channel_knots: int = None
     pretrained_degrees: tuple = None
+    gradient_mixing: bool = False
+    auxiliary_injection: bool = False
+    space_time_mixing: bool = False
 
     @property
     def widths(self):
@@ -35,6 +38,10 @@ class PooledConfig:
         return None if self.pretrained_degrees is None else self.pretrained_degrees[level]
 
     def check_channel_mixing(self):
+        if self.space_time_mixing and self.channel_knots is None:
+            raise ValueError("the space-time term builds on channel mixing and needs channel_knots")
+        if self.gradient_mixing and self.channel_knots is None:
+            raise ValueError("gradient mixing builds on channel mixing and needs channel_knots")
         if self.channel_knots is None:
             return
         if self.rank is not None or self.degree_filters or self.coefficient_filters:
@@ -73,6 +80,9 @@ class PooledSpherIDiff(nn.Module):
                 config.coefficient_filters,
                 config.channel_knots,
                 config.pretrained_degree(level),
+                config.gradient_mixing,
+                context.auxiliary_channels if config.auxiliary_injection else None,
+                config.space_time_mixing,
             )
 
         deepest = config.levels - 1
@@ -91,6 +101,8 @@ class PooledSpherIDiff(nn.Module):
         if config.noise_conditioning:
             self.level_embedding = nn.Sequential(nn.Linear(1, widths[0]), nn.SiLU(), zeroed(nn.Linear(widths[0], widths[0])))
         self.frame_levels = None
+        self.injects_auxiliary = config.auxiliary_injection
+        self.couples_frames = config.space_time_mixing
         self.set_half_precision(config.spectral_precision == "fp16")
 
     def set_frame_levels(self, levels):
@@ -112,17 +124,36 @@ class PooledSpherIDiff(nn.Module):
             if hasattr(module, "mix"):
                 module.half_precision = enabled
 
+    def coupling_levels(self, batch, frames):
+        if not self.couples_frames:
+            return None
+        levels = self.frame_levels
+        if levels is None or levels.shape != (batch, frames):
+            raise ValueError("the space-time term needs the noise level of every frame; call set_frame_levels first")
+        return levels
+
+    def auxiliary_levels(self, auxiliary):
+        batch, frames, channels, height, width = auxiliary.shape
+        if not self.injects_auxiliary:
+            return [None] * (len(self.plan.pools) + 1)
+        levels = [auxiliary.permute(0, 1, 3, 4, 2).reshape(batch, frames, height * width, channels)]
+        for pool in self.plan.pools:
+            levels.append(pool(levels[-1]))
+        return levels
+
     def forward(self, noisy, auxiliary):
         batch, frames, _, height, width = noisy.shape
         merged = torch.cat([noisy, auxiliary], dim=2)
         values = self.condition(self.uplift(merged.permute(0, 1, 3, 4, 2).reshape(batch, frames, height * width, -1)))
+        context = self.auxiliary_levels(auxiliary)
+        levels = self.coupling_levels(batch, frames)
         skips = []
         for level, block in enumerate(self.down):
-            values = block(values if level == 0 else self.plan.pools[level - 1](values))
+            values = block(values if level == 0 else self.plan.pools[level - 1](values), context[level], levels)
             skips.append(values)
-        values = self.middle(self.plan.pools[-1](values))
+        values = self.middle(self.plan.pools[-1](values), context[-1], levels)
         for level in reversed(range(len(self.up))):
-            values = self.up[level](self.plan.unpools[level](values)) + skips[level]
+            values = self.up[level](self.plan.unpools[level](values), context[level], levels) + skips[level]
         output = self.downlift(values).reshape(batch, frames, height, width, -1)
         return output.permute(0, 1, 4, 2, 3)
 

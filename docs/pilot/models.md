@@ -125,6 +125,42 @@ On the regional patch (`pretrained_degrees` gives the pre-trained band limit of 
 |---|---|---|---|
 | `spheridiff_pooled3_channel` | channel mixing, 8 knots, with noise conditioning and the spherical convolution | 2,415,897 | 2,481,140 |
 
+### Spectral gradients
+
+With `gradient_mixing` (together with `channel_knots`), the spectral stage of every block is `DegreeGradientMixing` in `src/spheridiff/models/spheridiff/gradient.py`. With L the band limit of the pre-trained level, h the field filtered as f_lm b(l), and the east and north gradients scaled as d_lambda / (L cos phi) and d_phi / L, the output is the synthesis of f (A(l) + diag a(l)) plus grad_x(h) M_x plus grad_y(h) M_y.
+
+- **A(l).** Channel mixing per degree from the knots, as in channel mixing. The east-west term B(l) is removed.
+- **a(l).** A free value per degree and channel, which loosens the smoothness of the knots. It starts at zero.
+- **b(l).** A filter per knot and channel before the gradients. It starts at one, because b and M multiply each other and would never learn if both started at zero.
+- **M_x and M_y.** Width x width mixings of the two gradient fields. They start at zero, so the block starts as channel mixing without the east-west term.
+- **Gradients.** The derivative tables come from a Legendre recurrence that also carries d P_lm / d phi and P_lm / cos phi (`legendre_with_slopes`), so both gradients are exact at the grid points and finite at the pole rows, where the exact values are used. On the patch, they come from the derivative of the reproducing kernel of the Slepian functions (`gradients_at`). Tests check both against finite differences.
+
+With `auxiliary_injection`, the 10 auxiliary channels (static fields, position and time) are pooled to every level and added to the hidden layer of each channel MLP through a bias-free linear map that starts at zero.
+
+On the patch, A, a and b are restricted to the Slepian basis of each level (A and b through the knot operators, a through the projection onto each degree). The pre-trained knots, a, b, M_x and M_y are frozen. The new knots of A and b above the pre-trained band limit, the new values of a and the update dG start at zero and are trained, together with the pointwise layers, the attention and the spherical convolution.
+
+| Name | Spectral stage | Parameters |
+|---|---|---|
+| `spheridiff_pooled3_gradient` | channel mixing with exact east and north gradients, auxiliary re-injection, noise conditioning and the spherical convolution | 1,816,345 |
+
+### Space-time coupling
+
+With `space_time_mixing` (together with `channel_knots`), the spectral stage of every block adds a term that couples the frames (`SpaceTimeTerm` in `src/spheridiff/models/spheridiff/spacetime.py`). For target frame t and source frame s with lag t - s in -4 to 4 (6-hour steps), frame t receives rho_(t-s)(l) R(m omega(l) (t - s)) f_s, gated by gamma(k_t, k_s), summed over s different from t.
+
+- **Rotation.** R rotates each pair of cosine (order +m) and sine (order -m) coefficients by m omega (t - s), which shifts the field east by omega (t - s) exactly. A test checks this against the field evaluated at shifted longitudes. Order 0 is only scaled.
+- **Coupling and speed.** rho (per lag, knot and channel) and omega (per knot and channel) are interpolated from the degree knots. Both start at zero, so the term starts switched off.
+- **Gate.** gamma = alpha(k_s)^2 / (alpha(k_s)^2 + sigma(k_s)^2) times sigmoid(u k_t + v k_s + w), with the rectified schedule of the diffusion process, so a source frame of pure noise contributes nothing. The model needs the noise level of every frame and raises an error when it is missing.
+- **Placement.** The term is added to the main coefficient output of the spectral stage, in parallel and before synthesis, and needs no extra transforms. It is computed with one fused multiply-add per source frame.
+
+On the patch, the coupling, the speed and the gate are frozen, and the term is restricted once to the Slepian basis of each level, G = U_M^T D U_M from the degrees below the pre-trained band limit. A trainable update dG_st in the Slepian basis, scaled by a trainable value per lag (starting at one), is added; dG_st starts at zero.
+
+| Name | Base | Parameters |
+|---|---|---|
+| `spheridiff_pooled3_channel_st` | `spheridiff_pooled3_channel` | 2,462,745 |
+| `spheridiff_pooled3_gradient_st` | `spheridiff_pooled3_gradient` | 1,863,193 |
+
+In a timing test on the RTX 4050 at batch 16, the term adds about 38% to the time per step of each base model.
+
 ## Speed notes
 
 A profile on the pilot sizes showed that SpherIDiff was limited by memory traffic of element-wise operations on its full-resolution tensors, not by arithmetic. Two changes that keep the mathematics the same were applied: the RMS normalisation uses the fused `torch.nn.functional.rms_norm` when it exists (with the original formula as a fallback), and the five-frame temporal attention is written as two small `einsum` products with a rotary embedding on the frame axis. In a local test they gave about 1.95 times the training speed with the same outputs (relative difference 8e-7 in fp32, and no added error in fp16 beyond the fp16 error of the original). The spectral stage still runs in fp32. Running it in fp16 would be faster still, with a small extra error, and was not adopted.
