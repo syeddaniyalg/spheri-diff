@@ -10,7 +10,7 @@ from spheridiff.models.wind.blocks import ResBlock, TransformerBlock
 
 from .levels import LevelPlan
 from .pooled import SPECTRAL_PRECISIONS
-from .spectral import build_mixing
+from .spectral import build_channel_mixing, build_mixing
 
 
 @dataclass(frozen=True)
@@ -23,12 +23,19 @@ class HybridConfig:
     transformer_blocks: int = 1
     degree_filters: bool = True
     spectral_precision: str = "fp16"
+    channel_knots: int = None
+    pretrained_degrees: tuple = None
 
     @property
     def widths(self):
         return [self.base_width * 2**level for level in range(self.levels)]
 
+    def pretrained_degree(self, level):
+        return None if self.pretrained_degrees is None else self.pretrained_degrees[level]
+
     def __post_init__(self):
+        if self.channel_knots is not None and self.degree_filters:
+            raise ValueError("channel mixing replaces the mode-mixing weight and its degree filters")
         if self.levels < 2:
             raise ValueError("a hybrid model needs at least two levels")
         if self.spectral_precision not in SPECTRAL_PRECISIONS:
@@ -39,10 +46,13 @@ class HybridConfig:
 
 
 class SpectralMixer(nn.Module):
-    def __init__(self, transform, width, degree_filters):
+    def __init__(self, transform, width, degree_filters, channel_knots=None, pretrained_degrees=None):
         super().__init__()
         self.norm = RMSNorm(width)
-        self.spectral = build_mixing(transform, None, width if degree_filters else None)
+        if channel_knots is None:
+            self.spectral = build_mixing(transform, None, width if degree_filters else None)
+        else:
+            self.spectral = build_channel_mixing(transform, width, channel_knots, pretrained_degrees)
 
     def forward(self, values):
         return values + self.spectral(self.norm(values)).to(values.dtype)
@@ -75,7 +85,7 @@ class HybridSpherIDiff(nn.Module):
         transforms, widths, deepest = self.plan.transforms, config.widths, config.levels - 1
         self.shapes = [(transform.height, transform.width) for transform in transforms]
         self.mixers = nn.ModuleList(
-            [SpectralMixer(transforms[level], widths[level], config.degree_filters) for level in range(config.levels)]
+            [SpectralMixer(transforms[level], widths[level], config.degree_filters, config.channel_knots, config.pretrained_degree(level)) for level in range(config.levels)]
         )
         self.uplift = nn.Linear(context.channels + context.auxiliary_channels, widths[0])
         self.down_blocks = nn.ModuleList([self.res_block(widths[level]) for level in range(deepest)])

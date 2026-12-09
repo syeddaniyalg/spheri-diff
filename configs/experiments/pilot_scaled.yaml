@@ -1,0 +1,6 @@
+name: pilot_scaled
+data: era5_5p6deg
+model: spheridiff_scaled
+train: pilot_25k
+evaluation: pilot
+seed: 42

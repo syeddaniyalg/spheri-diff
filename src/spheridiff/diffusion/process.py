@@ -4,7 +4,7 @@ import torch
 
 from spheridiff.sphere.transform import build_transform
 
-from .noise import GaussianNoise, SpectralNoise
+from .noise import CompleteNoise, GaussianNoise, SpectralNoise
 from .schedule import RectifiedSchedule
 
 
@@ -47,9 +47,12 @@ class DiffusionProcess:
         return alpha * target + sigma * noise, target
 
 
+NOISE_SOURCES = {"spectral": SpectralNoise, "complete": CompleteNoise}
+
+
 def build_process(noise, projection, grid, sphere=None):
-    needs_transform = noise == "spectral" or projection == "band_limit"
+    needs_transform = noise in NOISE_SOURCES or projection == "band_limit"
     transform = build_transform(grid, sphere) if needs_transform else None
-    noise_source = SpectralNoise(transform) if noise == "spectral" else GaussianNoise()
+    noise_source = NOISE_SOURCES[noise](transform) if noise in NOISE_SOURCES else GaussianNoise()
     projector = IdentityProjection() if projection == "identity" else BandLimitProjection(transform)
     return DiffusionProcess(RectifiedSchedule(), noise_source, projector)

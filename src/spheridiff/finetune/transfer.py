@@ -1,6 +1,7 @@
 import torch
 
-ADAPTATIONS = ("full", "delta_and_pointwise", "delta_only")
+ADAPTATIONS = ("full", "delta_and_pointwise", "delta_only", "slepian_and_pointwise")
+LOCAL_MARKER = ".local."
 RESTRICTED_SUFFIX = "spectral.restricted"
 DELTA_SUFFIX = "spectral.delta"
 SPACE_TIME_DELTA_SUFFIX = "space_time.delta"
@@ -87,4 +88,8 @@ def apply_adaptation(model, adaptation):
     if adaptation == "delta_only":
         for name, parameter in model.named_parameters():
             parameter.requires_grad_(name.endswith(DELTA_SUFFIX))
+    if adaptation == "slepian_and_pointwise":
+        for name, parameter in model.named_parameters():
+            if name.endswith(NEW_KNOT_SUFFIXES) or LOCAL_MARKER in name:
+                parameter.requires_grad_(False)
     return model

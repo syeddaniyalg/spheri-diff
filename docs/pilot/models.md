@@ -161,6 +161,30 @@ On the patch, the coupling, the speed and the gate are frozen, and the term is r
 
 In a timing test on the RTX 4050 at batch 16, the term adds about 38% to the time per step of each base model.
 
+## Scale-Matched SpherIDiff
+
+The Scale-Matched model (`spheridiff_scaled`, in `src/spheridiff/models/spheridiff/scaled.py`) keeps per-degree channel mixing as its spectral operator and places the other operations at the scale where they are useful. It has three levels with the band limits 31, 15 and 7 and the widths 64, 128 and 256.
+
+| Level | Block |
+|---|---|
+| 0 | channel mixing, local spherical convolution, channel MLP (ratio 2) |
+| 1 | channel mixing, channel MLP, temporal attention per point |
+| 2 | channel mixing (one knot per degree), channel MLP, space-time attention |
+
+- **Skips.** The skip of each level is added before the decoder block. In the pooled model it is added after the block, so the fine decoder block did not see the encoder features.
+- **Widths.** Width changes are linear maps on the coarser grid, so every stage of a level runs at the width of that level.
+- **Conditioning.** The noise level of every frame conditions the channel MLP of every block through a scale and a shift that start at zero.
+- **Noise and target.** The model uses the complete noise and the raw data as target, so its output is not limited to the band.
+- **Space-time attention.** At the coarsest level, the attention runs over all points and frames, and the score of every key is shifted by the logarithm of its area, which makes the attention a quadrature of an integral over the sphere.
+- **Local convolution.** The local convolution has a fixed radius in degrees. On the regional patch, each kernel is renormalised over its support inside the patch, so the centre and ring functions sum to one at the edges.
+- **Implementation.** Activations are stored with the points first, so every spherical transform and every pooling is one matrix product. The norms run in the precision of their input, the local convolution gathers a window of latitude rows and applies one batched product, and the attention per point uses plain matrix products. Tests check each of these against the earlier implementation. Separable transforms (a Fourier transform in longitude and a Legendre product per order) were tested and give the same operator, but on the 32 x 64 grid they were slower than the dense matrices, so the dense matrices are kept.
+
+| Name | Parameters | Trainable in fine-tuning |
+|---|---|---|
+| `spheridiff_scaled` | 2,602,585 | 1,062,068 (`slepian_and_pointwise`) |
+
+On the patch, every spectral stage restricts the frozen knots to the Slepian basis of its level and adds an M x M update, with M = 175, 44 and 11. No new knots are trained, and the local convolution is frozen, so all spatial adaptation happens in the Slepian basis.
+
 ## Speed notes
 
 A profile on the pilot sizes showed that SpherIDiff was limited by memory traffic of element-wise operations on its full-resolution tensors, not by arithmetic. Two changes that keep the mathematics the same were applied: the RMS normalisation uses the fused `torch.nn.functional.rms_norm` when it exists (with the original formula as a fallback), and the five-frame temporal attention is written as two small `einsum` products with a rotary embedding on the frame axis. In a local test they gave about 1.95 times the training speed with the same outputs (relative difference 8e-7 in fp32, and no added error in fp16 beyond the fp16 error of the original). The spectral stage still runs in fp32. Running it in fp16 would be faster still, with a small extra error, and was not adopted.

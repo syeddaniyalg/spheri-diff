@@ -24,6 +24,8 @@ class ForecastScores:
     crps: torch.Tensor
     ncrps: torch.Tensor
     ssr: torch.Tensor
+    band: torch.Tensor = None
+    above: torch.Tensor = None
 
 
 class ForecastAccumulators:
@@ -33,6 +35,8 @@ class ForecastAccumulators:
         self.physical_crps = RunningMean()
         self.normalised_crps = RunningMean()
         self.variance = RunningMean()
+        self.band_error = RunningMean()
+        self.above_error = RunningMean()
         self.window_error = []
         self.window_crps = []
 
@@ -81,8 +85,23 @@ class ForecastEvaluator:
         accumulators.normalised_crps.add(normalised_crps)
         accumulators.physical_crps.add(crps_unbiased(physical_ensemble, physical_truth, self.area))
         accumulators.variance.add(ensemble_variance(physical_ensemble, self.area))
+        self.accumulate_split(accumulators, mean - truth)
         accumulators.window_error.append(normalised_error[:, 1:].mean(dim=(1, 2)).cpu())
         accumulators.window_crps.append(normalised_crps[:, 1:].mean(dim=(1, 2)).cpu())
+
+    def accumulate_split(self, accumulators, error):
+        transform = getattr(self.process.noise, "transform", None)
+        if transform is None:
+            return
+        inside = transform.to(error.device).band_limit(error)
+        zero = torch.zeros_like(error)
+        accumulators.band_error.add(mean_square_error(inside, zero, self.area))
+        accumulators.above_error.add(mean_square_error(error - inside, zero, self.area))
+
+    def split_scores(self, accumulators):
+        if accumulators.band_error.total is None:
+            return None, None
+        return accumulators.band_error.mean().sqrt(), accumulators.above_error.mean().sqrt()
 
     def scores(self, accumulators):
         members = self.settings.members
@@ -95,6 +114,8 @@ class ForecastEvaluator:
             crps=accumulators.physical_crps.mean(),
             ncrps=accumulators.normalised_crps.mean(),
             ssr=factor * spread / error.clamp_min(1e-12),
+            band=self.split_scores(accumulators)[0],
+            above=self.split_scores(accumulators)[1],
         )
 
     @torch.no_grad()
@@ -159,6 +180,9 @@ def flatten_scores(scores, names, fields, step_hours, include_ssr=False):
         "nrmse/mean": scores.nrmse[1:].mean().item(),
         "crps_normalised/mean": scores.ncrps[1:].mean().item(),
     }
+    if scores.band is not None:
+        record["nrmse_in_band/mean"] = scores.band[1:].mean().item()
+        record["nrmse_above_band/mean"] = scores.above[1:].mean().item()
     for field in fields:
         column = names.index(field)
         for lead in range(1, scores.rmse.shape[0]):

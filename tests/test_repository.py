@@ -39,6 +39,7 @@ CHANNEL_MIXING_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_channel_mix
 GRADIENT_MIXING_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_gradient_mixing.ipynb"
 GRADIENT_SPACE_TIME_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_gradient_space_time.ipynb"
 WIND_25K_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_wind_25k.ipynb"
+SCALE_MATCHED_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_scale_matched.ipynb"
 RANK_NOTEBOOK = PROJECT_ROOT / "notebooks" / "colab_pilot_l31_rank128.ipynb"
 NOTEBOOKS = [
     NOTEBOOK,
@@ -202,7 +203,7 @@ def test_band_limit_31_notebook_trains_one_run_per_gpu_at_a_time():
 def test_finetune_notebook_keeps_wind_and_spheridiff_on_separate_gpus():
     source = notebook_source(FINETUNE_NOTEBOOK)
     for path in (CONFIG_ROOT / "experiments").glob("finetune_*.yaml"):
-        if not path.stem.startswith(("finetune_pooled", "finetune_hybrid", "finetune_wind_s_25k", "finetune_wind_m_25k")):
+        if not path.stem.startswith(("finetune_pooled", "finetune_hybrid", "finetune_wind_s_25k", "finetune_wind_m_25k", "finetune_scaled")):
             assert f'"{path.stem}"' in source
     assert "PLACEMENT = [(0, queue(WIND_EXPERIMENTS)), (1, queue(SPHERIDIFF_EXPERIMENTS))]" in source
     assert "finetune_job(name, PRETRAINED_ROOT)" in source and "ZERO_SHOT_SUFFIX" in source
@@ -423,3 +424,17 @@ def test_command_line_scripts_start():
             env={**os.environ, **environment},
         )
         assert result.returncode == 0, (script, result.stderr)
+
+
+def test_scale_matched_notebook_runs_the_model_and_its_control_through_all_jobs():
+    source = notebook_source(SCALE_MATCHED_NOTEBOOK)
+    assert 'FIRST_GPU_VARIANTS = ["scaled"]' in source
+    assert 'SECOND_GPU_VARIANTS = ["pooled3_channel_complete"]' in source
+    assert "PLACEMENT = [(0, queue(FIRST_GPU_VARIANTS)), (1, queue(SECOND_GPU_VARIANTS))]" in source
+    assert "scale_matched_results.zip" in source and "DEADLINE" not in source
+    for variant in ("scaled", "pooled3_channel_complete"):
+        pretraining, finetuning = load_experiment(f"pilot_{variant}"), load_experiment(f"finetune_{variant}")
+        assert (pretraining.data, pretraining.train, pretraining.seed) == ("era5_5p6deg", "pilot_25k", 42)
+        assert (finetuning.data, finetuning.train) == ("era5_1p5deg_south_asia", "finetune")
+        assert finetuning.pretrained == f"pilot_{variant}/ema_weights.pt"
+    assert load_experiment("finetune_scaled").adaptation == "slepian_and_pointwise"

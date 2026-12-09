@@ -135,6 +135,7 @@ def test_finetune_experiments_name_their_start_and_adaptation(name):
     assert spec.data == "era5_1p5deg_south_asia" and spec.train == "finetune" and spec.seed == 42
     assert spec.pretrained.endswith(".pt")
     expected = "full" if "wind" in name else ("delta_only" if name.endswith("delta_only") else "delta_and_pointwise")
+    expected = "slepian_and_pointwise" if name == "finetune_scaled" else expected
     assert spec.adaptation == expected
 
 

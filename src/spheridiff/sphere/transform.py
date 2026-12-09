@@ -61,6 +61,14 @@ class MatrixTransform(nn.Module):
         with torch.autocast(device_type=field.device.type, enabled=False):
             return field.float().flatten(-2) @ self.synthesis.T
 
+    def analysis_adjoint(self, coefficients):
+        with torch.autocast(device_type=coefficients.device.type, enabled=False):
+            flat = coefficients.float() @ self.analysis.T
+            return flat.unflatten(-1, (self.height, self.width))
+
+    def mode_variance(self):
+        return float((self.analysis.double() ** 2).sum(dim=0).mean())
+
     def band_limit(self, field):
         return self.synthesise(self.analyse(field))
 
