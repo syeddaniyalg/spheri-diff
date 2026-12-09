@@ -119,16 +119,17 @@ def hat_basis(positions, degrees):
     return np.stack([np.interp(np.arange(degrees), positions, identity[k]) for k in range(len(positions))], axis=1)
 
 
-def extended_positions(pretrained, pretrained_degrees, degrees):
-    added = np.linspace(float(pretrained_degrees), degrees - 1.0, min(len(pretrained), degrees - pretrained_degrees))
+def extended_positions(pretrained, pretrained_degrees, degrees, new_knots=None):
+    count = min(new_knots or len(pretrained), degrees - pretrained_degrees)
+    added = np.linspace(float(pretrained_degrees), degrees - 1.0, count)
     return np.concatenate([pretrained, added])
 
 
-def regional_basis(degrees, knots, pretrained_degrees):
+def regional_basis(degrees, knots, pretrained_degrees, new_knots=None):
     if degrees <= pretrained_degrees:
         raise ValueError(f"the regional band limit {degrees} must exceed the pretrained one {pretrained_degrees}")
     pretrained = knot_positions(pretrained_degrees, knots)
-    basis = hat_basis(extended_positions(pretrained, pretrained_degrees, degrees), degrees)
+    basis = hat_basis(extended_positions(pretrained, pretrained_degrees, degrees, new_knots), degrees)
     basis[pretrained_degrees:, : len(pretrained)] = 0.0
     return basis, len(pretrained)
 
@@ -184,9 +185,9 @@ def slepian_degree_operators(transform, basis, scale):
 
 
 class SlepianDegreeChannelMixing(SpectralStage):
-    def __init__(self, transform, width, knots, pretrained_degrees):
+    def __init__(self, transform, width, knots, pretrained_degrees, new_knots=None):
         super().__init__(transform)
-        basis, pretrained = regional_basis(transform.degrees, knots, pretrained_degrees)
+        basis, pretrained = regional_basis(transform.degrees, knots, pretrained_degrees, new_knots)
         added = basis.shape[1] - pretrained
         operators = slepian_degree_operators(transform, basis, pretrained_degrees)
         self.register_buffer("operators", torch.tensor(operators, dtype=torch.float32), persistent=False)
@@ -206,12 +207,12 @@ class SlepianDegreeChannelMixing(SpectralStage):
         return spectral + torch.matmul(self.delta.mT, coefficients)
 
 
-def build_channel_mixing(transform, width, knots, pretrained_degrees):
+def build_channel_mixing(transform, width, knots, pretrained_degrees, new_knots=None):
     if not getattr(transform, "regional", False):
         return DegreeChannelMixing(transform, width, knots)
     if pretrained_degrees is None:
         raise ValueError("regional channel mixing needs the pretrained band limit of each level")
-    return SlepianDegreeChannelMixing(transform, width, knots, pretrained_degrees)
+    return SlepianDegreeChannelMixing(transform, width, knots, pretrained_degrees, new_knots)
 
 
 def build_mixing(transform, rank=None, filter_width=None, per_coefficient=False):

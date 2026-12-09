@@ -185,6 +185,27 @@ The Scale-Matched model (`spheridiff_scaled`, in `src/spheridiff/models/spheridi
 
 On the patch, every spectral stage restricts the frozen knots to the Slepian basis of its level and adds an M x M update, with M = 175, 44 and 11. No new knots are trained, and the local convolution is frozen, so all spatial adaptation happens in the Slepian basis.
 
+## Scale-Matched SpherIDiff v3
+
+Version 3 (`spheridiff_scaled_v3`, in `src/spheridiff/models/spheridiff/scaled_v3.py`) keeps the levels, widths and band limits of the Scale-Matched model and changes how information moves between levels.
+
+| Level | Block |
+|---|---|
+| 0 | one decoder block: channel mixing and local spherical convolution under one shared norm, channel MLP |
+| 1 | down block: channel mixing, channel MLP. Up block: the same, with temporal attention per point |
+| 2 | channel mixing (one knot per degree), channel MLP, space-time attention |
+
+- **Two-path pooling.** Each pooling adds the spectral truncation to the coarser band and a strided convolution with the fixed physical kernel of the local stage, evaluated at the coarse points with the fine points as quadrature. The kernel spacing follows the band limit of the finer level. Unpooling adds spectral synthesis and the transposed kernel. A test checks that the two paths together keep every physical degree of freedom of the 32 x 64 grid (rank 1,922 of 2,048, where the missing directions are the repeated points of the two pole rows).
+- **Level 0.** The encoder block at level 0 is removed, because its pooled output was truncated to the coarser band. The uplifted input feeds both the skip and the pooling.
+- **Temporal attention.** The option `frame_attention` places temporal attention per point in no level-1 block, in the up block only, or in both. The default is the up block. In 1,000-step runs on the RTX 4050, the model without it learned as slowly as WIND-S at first, and the up block alone recovered almost all of the gain of both blocks at a lower cost.
+- **Fine-tuning.** On the patch, every spectral stage adds two new degree knots above the pre-trained band to the M x M Slepian update. The adaptation `delta_and_pointwise` trains these, the pointwise layers and the channel weights of the fixed kernels.
+
+| Name | Parameters | Trainable in fine-tuning |
+|---|---|---|
+| `spheridiff_scaled_v3` | 2,757,529 | 1,694,419 (`delta_and_pointwise`) |
+
+In a test on the RTX 4050 at batch 16, a training step took 0.082 s, against 0.094 s for WIND-S.
+
 ## Speed notes
 
 A profile on the pilot sizes showed that SpherIDiff was limited by memory traffic of element-wise operations on its full-resolution tensors, not by arithmetic. Two changes that keep the mathematics the same were applied: the RMS normalisation uses the fused `torch.nn.functional.rms_norm` when it exists (with the original formula as a fallback), and the five-frame temporal attention is written as two small `einsum` products with a rotary embedding on the frame axis. In a local test they gave about 1.95 times the training speed with the same outputs (relative difference 8e-7 in fp32, and no added error in fp16 beyond the fp16 error of the original). The spectral stage still runs in fp32. Running it in fp16 would be faster still, with a small extra error, and was not adopted.

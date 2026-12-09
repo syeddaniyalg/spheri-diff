@@ -40,6 +40,7 @@ GRADIENT_MIXING_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_gradient_m
 GRADIENT_SPACE_TIME_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_gradient_space_time.ipynb"
 WIND_25K_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_wind_25k.ipynb"
 SCALE_MATCHED_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_scale_matched.ipynb"
+SCALE_MATCHED_V3_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_scale_matched_v3.ipynb"
 RANK_NOTEBOOK = PROJECT_ROOT / "notebooks" / "colab_pilot_l31_rank128.ipynb"
 NOTEBOOKS = [
     NOTEBOOK,
@@ -438,3 +439,17 @@ def test_scale_matched_notebook_runs_the_model_and_its_control_through_all_jobs(
         assert (finetuning.data, finetuning.train) == ("era5_1p5deg_south_asia", "finetune")
         assert finetuning.pretrained == f"pilot_{variant}/ema_weights.pt"
     assert load_experiment("finetune_scaled").adaptation == "slepian_and_pointwise"
+
+
+def test_scale_matched_v3_notebook_runs_the_model_and_wind_s_through_all_jobs():
+    source = notebook_source(SCALE_MATCHED_V3_NOTEBOOK)
+    assert 'FIRST_GPU_VARIANTS = ["scaled_v3"]' in source
+    assert 'SECOND_GPU_VARIANTS = ["wind_s_25k"]' in source
+    assert "PLACEMENT = [(0, queue(FIRST_GPU_VARIANTS)), (1, queue(SECOND_GPU_VARIANTS))]" in source
+    assert "scale_matched_v3_results.zip" in source and "DEADLINE" not in source
+    for variant in ("scaled_v3", "wind_s_25k"):
+        pretraining, finetuning = load_experiment(f"pilot_{variant}"), load_experiment(f"finetune_{variant}")
+        assert (pretraining.data, pretraining.train, pretraining.seed) == ("era5_5p6deg", "pilot_25k", 42)
+        assert (finetuning.data, finetuning.train) == ("era5_1p5deg_south_asia", "finetune")
+        assert finetuning.pretrained == f"pilot_{variant}/ema_weights.pt"
+    assert load_experiment("finetune_scaled_v3").adaptation == "delta_and_pointwise"

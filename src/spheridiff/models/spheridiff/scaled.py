@@ -86,9 +86,9 @@ class GlobalSpectral(nn.Module):
 
 
 class RegionalSpectral(nn.Module):
-    def __init__(self, transform, width, knots, pretrained_degrees):
+    def __init__(self, transform, width, knots, pretrained_degrees, new_knots=None):
         super().__init__()
-        self.spectral = build_channel_mixing(transform, width, knots, pretrained_degrees)
+        self.spectral = build_channel_mixing(transform, width, knots, pretrained_degrees, new_knots)
 
     def forward(self, values):
         return self.spectral(values.permute(1, 2, 0, 3)).permute(2, 0, 1, 3)

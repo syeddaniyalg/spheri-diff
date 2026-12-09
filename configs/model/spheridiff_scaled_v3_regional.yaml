@@ -1,0 +1,22 @@
+name: spheridiff_scaled_v3
+
+sphere:
+  kind: slepian
+  method: kernel
+  bandlimit: 120
+
+diffusion:
+  noise: complete
+  projection: identity
+
+architecture:
+  base_width: 64
+  levels: 3
+  heads: 4
+  channel_knots: 8
+  mlp_ratio: 2
+  embedding_dim: 64
+  spectral_precision: fp16
+  frame_attention: up
+  pretrained_degrees: [31, 15, 7]
+  new_knots: 2
