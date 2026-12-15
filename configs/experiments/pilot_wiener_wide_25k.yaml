@@ -1,0 +1,6 @@
+name: pilot_wiener_wide_25k
+data: era5_5p6deg
+model: spheridiff_wiener_wide
+train: pilot_25k
+evaluation: pilot
+seed: 42

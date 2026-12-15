@@ -47,7 +47,7 @@ def build_components(spec, cache_root=None):
     grid, statistics = load_grid(config), load_dataset_statistics(config)
     names = channel_names(config.channels)
     model_spec = load_model_spec(spec.model)
-    process = build_process(model_spec.noise, model_spec.projection, grid, model_spec.sphere)
+    process = build_process(model_spec.noise, model_spec.projection, grid, model_spec.sphere, model_spec.levels, model_spec.guidance)
     auxiliary = auxiliary_channel_count(config.channels.static_fields)
     context = ModelContext(len(names), auxiliary, config.frames, grid, model_spec.sphere)
     torch.manual_seed(spec.seed)

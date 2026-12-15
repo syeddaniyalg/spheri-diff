@@ -1,0 +1,27 @@
+name: spheridiff_wiener
+
+sphere:
+  kind: slepian
+  method: kernel
+  bandlimit: 120
+
+diffusion:
+  noise: complete
+  projection: identity
+  levels: shared
+  guidance: identity
+
+architecture:
+  prior: artifacts/priors/era5_1p5deg_south_asia.npz
+  base_width: 32
+  level_widths: [48, 96, 96]
+  levels: 3
+  heads: 4
+  channel_knots: 8
+  mlp_ratio: 2
+  embedding_dim: 64
+  spectral_precision: fp16
+  frame_attention: up
+  east_west: false
+  pretrained_degrees: [31, 15, 7]
+  new_knots: 2

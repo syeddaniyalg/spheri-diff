@@ -148,6 +148,20 @@ The WIND references above were trained for 45,000 steps, before the budget was f
 
 `notebooks/kaggle_pilot_scale_matched_v3.ipynb` runs the Scale-Matched SpherIDiff v3 (`pilot_scaled_v3`, see [models.md](models.md#scale-matched-spheridiff-v3)) on the first GPU and WIND-S (`pilot_wind_s_25k`) on the second GPU, with the same pipeline as the Scale-Matched experiment: 25,000 steps of pre-training (`pilot_25k`), the final protocol on the global test year, 5,000 steps of fine-tuning on the South Asia patch, and the final protocol on the patch, zero-shot and after fine-tuning. The fine-tuning of `finetune_scaled_v3` uses `delta_and_pointwise` (1,694,419 trainable parameters), and WIND-S fine-tunes all of its weights. WIND-S is run again so that both models are measured with the same code, on the same hardware and in the same session. The results are packed into `scale_matched_v3_results.zip`.
 
+## Wiener experiment
+
+`notebooks/kaggle_pilot_wiener.ipynb` runs the Wiener SpherIDiff (see [models.md](models.md#wiener-spheridiff)) at two sizes and two step budgets, and WIND-S at the shorter budget, on two GPUs in parallel.
+
+| Run | Model | Schedule |
+|---|---|---|
+| `pilot_wiener_small_25k` | `spheridiff_wiener` | `pilot_25k` |
+| `pilot_wiener_small_12k5` | `spheridiff_wiener` | `pilot_12k5` |
+| `pilot_wiener_wide_25k` | `spheridiff_wiener_wide` | `pilot_25k` |
+| `pilot_wiener_wide_12k5` | `spheridiff_wiener_wide` | `pilot_12k5` |
+| `pilot_wind_s_12k5` | `wind_s` | `pilot_12k5` |
+
+`pilot_12k5` is `pilot_25k` with 12,500 steps, so its cosine schedule ends at step 12,500. WIND-S at 25,000 steps comes from the Scale-Matched v3 experiment. Each run follows the pipeline of that experiment: pre-training, the final protocol on the global test year, 5,000 steps of fine-tuning on the South Asia patch, and the final protocol on the patch, zero-shot and after fine-tuning. The Wiener runs fine-tune with `delta_and_pointwise`, and WIND-S fine-tunes all of its weights. Before the jobs, the notebook estimates the global prior from the years 2010 to 2019 and the regional prior from the years 2017 to 2019, and writes them to `artifacts/priors/`. The first GPU runs the two 25,000-step runs, and the second GPU runs the other three. The results are packed into `wiener_budget_results.zip`.
+
 ## Cooldown test of the step budget
 
 Under the cosine schedule the late part of a learning curve flattens partly because the learning rate decays, so the curve alone does not show how many steps a run needed. The cooldown test measures this from the milestone checkpoints of the main pilot, without training the runs again.

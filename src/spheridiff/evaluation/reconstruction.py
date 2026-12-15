@@ -94,7 +94,7 @@ class ReconstructionEvaluator:
             self.protocol.noise_variance,
             self.protocol.solver_iterations,
             self.protocol.solver,
-            self.process.noise.covariance(self.device),
+            self.process.guidance_covariance(self.device),
         )
         steps = self.protocol.ddim_steps
         return ddim_sample(denoiser, self.process, auxiliary, channels, steps, generator=generator)

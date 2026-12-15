@@ -10,11 +10,19 @@ class ModelSpec:
     projection: str
     architecture: dict
     sphere: dict = field(default_factory=dict)
+    levels: str = "independent"
+    guidance: str = "noise"
 
 
 def load_model_spec(value):
     raw = read_yaml(value, "model")
     diffusion = raw["diffusion"]
     return ModelSpec(
-        raw["name"], diffusion["noise"], diffusion["projection"], raw["architecture"], raw.get("sphere", {})
+        raw["name"],
+        diffusion["noise"],
+        diffusion["projection"],
+        raw["architecture"],
+        raw.get("sphere", {}),
+        diffusion.get("levels", "independent"),
+        diffusion.get("guidance", "noise"),
     )

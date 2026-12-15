@@ -66,17 +66,19 @@ class Matrix(nn.Module):
 
 
 class GlobalSpectral(nn.Module):
-    def __init__(self, transform, width, knots):
+    def __init__(self, transform, width, knots, east_west=True):
         super().__init__()
-        self.spectral = DegreeChannelMixing(transform, width, knots)
+        self.spectral = DegreeChannelMixing(transform, width, knots, east_west)
         self.analysis = Matrix(transform.analysis.T)
         self.synthesis = Matrix(transform.synthesis.T)
 
     def mix(self, coefficients):
         mixing = self.spectral
         flat = coefficients.reshape(coefficients.shape[0], -1, coefficients.shape[-1])
-        swapped = flat[mixing.partner] * mixing.zonal_scale.to(flat.dtype)[:, None, None]
         isotropic = torch.einsum("ln,ncd->lcd", mixing.basis, mixing.isotropic)[mixing.degrees_of].to(flat.dtype)
+        if not mixing.east_west:
+            return torch.bmm(flat, isotropic).view(coefficients.shape)
+        swapped = flat[mixing.partner] * mixing.zonal_scale.to(flat.dtype)[:, None, None]
         zonal = torch.einsum("ln,ncd->lcd", mixing.basis, mixing.zonal)[mixing.degrees_of].to(flat.dtype)
         mixed = torch.baddbmm(torch.bmm(swapped, zonal), flat, isotropic)
         return mixed.view(coefficients.shape)
@@ -86,9 +88,9 @@ class GlobalSpectral(nn.Module):
 
 
 class RegionalSpectral(nn.Module):
-    def __init__(self, transform, width, knots, pretrained_degrees, new_knots=None):
+    def __init__(self, transform, width, knots, pretrained_degrees, new_knots=None, east_west=True):
         super().__init__()
-        self.spectral = build_channel_mixing(transform, width, knots, pretrained_degrees, new_knots)
+        self.spectral = build_channel_mixing(transform, width, knots, pretrained_degrees, new_knots, east_west)
 
     def forward(self, values):
         return self.spectral(values.permute(1, 2, 0, 3)).permute(2, 0, 1, 3)

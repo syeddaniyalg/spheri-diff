@@ -145,12 +145,13 @@ def partner_index(degrees):
 
 
 class DegreeChannelMixing(SpectralStage):
-    def __init__(self, transform, width, knots):
+    def __init__(self, transform, width, knots, east_west=True):
         super().__init__(transform)
         degrees = transform.degrees
         basis = hat_basis(knot_positions(degrees, knots), degrees)
+        self.east_west = east_west
         self.isotropic = nn.Parameter(torch.zeros(basis.shape[1], width, width))
-        self.zonal = nn.Parameter(torch.zeros(basis.shape[1], width, width))
+        self.zonal = nn.Parameter(torch.zeros(basis.shape[1], width, width)) if east_west else None
         self.register_buffer("basis", torch.tensor(basis, dtype=torch.float32), persistent=False)
         self.register_buffer("degrees_of", degree_index(degrees * degrees), persistent=False)
         self.register_buffer("partner", torch.tensor(partner_index(degrees)), persistent=False)
@@ -159,12 +160,16 @@ class DegreeChannelMixing(SpectralStage):
 
     def degree_weights(self):
         isotropic = torch.einsum("ln,ncd->lcd", self.basis, self.isotropic)
+        if not self.east_west:
+            return isotropic[self.degrees_of]
         zonal = torch.einsum("ln,ncd->lcd", self.basis, self.zonal)
         return torch.cat([isotropic, zonal], dim=1)[self.degrees_of]
 
     def mix(self, coefficients):
-        swapped = coefficients[..., self.partner, :] * self.zonal_scale.to(coefficients.dtype)[:, None]
-        stacked = torch.cat([coefficients, swapped], dim=-1)
+        stacked = coefficients
+        if self.east_west:
+            swapped = coefficients[..., self.partner, :] * self.zonal_scale.to(coefficients.dtype)[:, None]
+            stacked = torch.cat([coefficients, swapped], dim=-1)
         count, width = stacked.shape[-2:]
         flat = stacked.movedim(-2, 0).reshape(count, -1, width)
         mixed = torch.bmm(flat, self.degree_weights().to(flat.dtype))
@@ -185,20 +190,24 @@ def slepian_degree_operators(transform, basis, scale):
 
 
 class SlepianDegreeChannelMixing(SpectralStage):
-    def __init__(self, transform, width, knots, pretrained_degrees, new_knots=None):
+    def __init__(self, transform, width, knots, pretrained_degrees, new_knots=None, east_west=True):
         super().__init__(transform)
         basis, pretrained = regional_basis(transform.degrees, knots, pretrained_degrees, new_knots)
         added = basis.shape[1] - pretrained
         operators = slepian_degree_operators(transform, basis, pretrained_degrees)
+        operators = operators if east_west else operators[: basis.shape[1]]
+        self.east_west = east_west
         self.register_buffer("operators", torch.tensor(operators, dtype=torch.float32), persistent=False)
         self.isotropic = nn.Parameter(torch.zeros(pretrained, width, width), requires_grad=False)
-        self.zonal = nn.Parameter(torch.zeros(pretrained, width, width), requires_grad=False)
         self.isotropic_new = nn.Parameter(torch.zeros(added, width, width))
-        self.zonal_new = nn.Parameter(torch.zeros(added, width, width))
+        self.zonal = nn.Parameter(torch.zeros(pretrained, width, width), requires_grad=False) if east_west else None
+        self.zonal_new = nn.Parameter(torch.zeros(added, width, width)) if east_west else None
         size = transform.coefficients
         self.delta = nn.Parameter(torch.zeros(size, size))
 
     def knot_weights(self):
+        if not self.east_west:
+            return torch.cat([self.isotropic, self.isotropic_new])
         return torch.cat([self.isotropic, self.isotropic_new, self.zonal, self.zonal_new])
 
     def mix(self, coefficients):
@@ -207,12 +216,12 @@ class SlepianDegreeChannelMixing(SpectralStage):
         return spectral + torch.matmul(self.delta.mT, coefficients)
 
 
-def build_channel_mixing(transform, width, knots, pretrained_degrees, new_knots=None):
+def build_channel_mixing(transform, width, knots, pretrained_degrees, new_knots=None, east_west=True):
     if not getattr(transform, "regional", False):
-        return DegreeChannelMixing(transform, width, knots)
+        return DegreeChannelMixing(transform, width, knots, east_west)
     if pretrained_degrees is None:
         raise ValueError("regional channel mixing needs the pretrained band limit of each level")
-    return SlepianDegreeChannelMixing(transform, width, knots, pretrained_degrees, new_knots)
+    return SlepianDegreeChannelMixing(transform, width, knots, pretrained_degrees, new_knots, east_west)
 
 
 def build_mixing(transform, rank=None, filter_width=None, per_coefficient=False):

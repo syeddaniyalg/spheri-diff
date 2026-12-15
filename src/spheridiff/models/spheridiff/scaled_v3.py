@@ -28,9 +28,13 @@ class ScaledV3Config:
     pretrained_degrees: tuple = None
     new_knots: int = None
     frame_attention: str = "up"
+    east_west: bool = True
+    level_widths: tuple = None
 
     @property
     def widths(self):
+        if self.level_widths is not None:
+            return list(self.level_widths)
         return [self.base_width * 2**level for level in range(self.levels)]
 
     def pretrained_degree(self, level):
@@ -45,6 +49,8 @@ class ScaledV3Config:
             raise ValueError(f"unknown spectral precision '{self.spectral_precision}', choose from {SPECTRAL_PRECISIONS}")
         if self.pretrained_degrees is not None and len(self.pretrained_degrees) != self.levels:
             raise ValueError("give one pretrained band limit per level")
+        if self.level_widths is not None and len(self.level_widths) != self.levels:
+            raise ValueError("give one width per level")
 
 
 def cross_geometry(target_grid, source_grid):
@@ -200,8 +206,9 @@ class ScaledV3SpherIDiff(nn.Module):
     def spectral(self, level):
         config, width, transform = self.config, self.config.widths[level], self.transforms[level]
         if not self.regional:
-            return GlobalSpectral(transform, width, config.channel_knots)
-        return RegionalSpectral(transform, width, config.channel_knots, config.pretrained_degree(level), config.new_knots)
+            return GlobalSpectral(transform, width, config.channel_knots, config.east_west)
+        degrees = config.pretrained_degree(level)
+        return RegionalSpectral(transform, width, config.channel_knots, degrees, config.new_knots, config.east_west)
 
     def block(self, level, role):
         config, width = self.config, self.config.widths[level]

@@ -206,6 +206,36 @@ Version 3 (`spheridiff_scaled_v3`, in `src/spheridiff/models/spheridiff/scaled_v
 
 In a test on the RTX 4050 at batch 16, a training step took 0.082 s, against 0.094 s for WIND-S.
 
+## Wiener SpherIDiff
+
+The Wiener SpherIDiff (`spheridiff_wiener`, in `src/spheridiff/models/spheridiff/wiener.py` and `gaussian_prior.py`) splits the denoiser into a closed-form Gaussian prior and a small trained network. The output is the prior estimate plus the network correction, and the last layer of the network starts at zero, so the model starts as its prior.
+
+### Gaussian prior
+
+The prior is the posterior mean of a Gaussian model of the band-limited coefficients, given the noisy state at its noise levels. It has no trained parameters. Its statistics are estimated once from 4,000 windows of the training years by `scripts/gaussian_prior.py`.
+
+| Part | Modes | Covariance |
+|---|---|---|
+| Markov blocks | degrees below 20: each zonal mode, and each pair of orders plus and minus m of one degree | a state covariance and a 6-hour propagator over all channels (and both members of a pair), which give the covariance of the five frames as a linear inverse model |
+| Kronecker blocks | degrees 20 and above, each mode on its own | one covariance over frames times one covariance over channels, shared by all modes of a degree |
+| Above the band | the part of the grid that the band limit cannot represent | a scalar Wiener gain per point and channel |
+
+- **Size.** The global prior holds 1.20 million fixed values, and the regional prior holds 0.25 million. Above the cut-off degree, the storage grows linearly with the band limit.
+- **Choice of structure.** On the validation year, with statistics from 2017 to 2019, the forecast error of the prior alone was 0.304 with full covariances (15.1 million values), 0.307 with a rank-64 covariance per mode group (7.9 million), and 0.314 with this structure. A single Kronecker product per group gave 0.330, and a diagonal covariance above degree 16 gave 0.346.
+- **Exact solve.** Training draws the noise levels in the two patterns that the sampler uses: all frames at one level, or a clean first frame and one level for the other frames (`levels: shared`). For these patterns, the Markov blocks use a factorisation of the pencil of the covariance and the noise that is computed once when the model is built, so a step needs only matrix products. Any other pattern falls back to a direct solve. The Kronecker blocks are solved exactly in the eigenbasis of their channel covariance, as small systems over the frames.
+- **Regional form.** On the South Asia patch, the same Markov blocks are estimated for each Slepian function at the regional band limit 120. Fine-tuning replaces the global prior with the regional one and transfers the network weights. The zero-shot model on the patch therefore uses regional statistics in its prior, and only its network is unadapted.
+
+### Network
+
+The network is SpherIDiff v3 without the east-west channel term (`east_west: false`), in two sizes: `spheridiff_wiener` with the widths 32, 64 and 64 and no temporal attention at level 1, and `spheridiff_wiener_wide` with the widths 48, 96 and 96 and temporal attention in the level-1 up block. It receives the prior estimate as extra auxiliary channels. MMPS uses the identity covariance for this model (`guidance: identity`). In the screens, it gave lower errors than the complete-noise covariance on all four spatial tasks (for example 0.430 against 0.449 for spatial downsampling with the widths 32, 96 and 96).
+
+| Name | Trained parameters | Fixed prior values | Trainable in fine-tuning |
+|---|---|---|---|
+| `spheridiff_wiener` | 275,161 | 1,204,675 | 234,003 (`delta_and_pointwise`) |
+| `spheridiff_wiener_wide` | 625,721 | 1,204,675 | not yet measured |
+
+In the 5,000-step screens on the RTX 4050 (training years 2017 to 2019), a training step took 0.059 s for the small size and 0.088 s for the wide size, against 0.120 s for WIND-S, and the validation forecast error after 5,000 steps was 0.320 and 0.299 against 0.422. The model was ahead on the forecast and the temporal tasks, and behind WIND-S by 0.01 to 0.05 on the spatial tasks.
+
 ## Speed notes
 
 A profile on the pilot sizes showed that SpherIDiff was limited by memory traffic of element-wise operations on its full-resolution tensors, not by arithmetic. Two changes that keep the mathematics the same were applied: the RMS normalisation uses the fused `torch.nn.functional.rms_norm` when it exists (with the original formula as a fallback), and the five-frame temporal attention is written as two small `einsum` products with a rotary embedding on the frame axis. In a local test they gave about 1.95 times the training speed with the same outputs (relative difference 8e-7 in fp32, and no added error in fp16 beyond the fp16 error of the original). The spectral stage still runs in fp32. Running it in fp16 would be faster still, with a small extra error, and was not adopted.

@@ -41,6 +41,7 @@ GRADIENT_SPACE_TIME_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_gradie
 WIND_25K_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_wind_25k.ipynb"
 SCALE_MATCHED_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_scale_matched.ipynb"
 SCALE_MATCHED_V3_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_scale_matched_v3.ipynb"
+WIENER_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_wiener.ipynb"
 RANK_NOTEBOOK = PROJECT_ROOT / "notebooks" / "colab_pilot_l31_rank128.ipynb"
 NOTEBOOKS = [
     NOTEBOOK,
@@ -204,7 +205,7 @@ def test_band_limit_31_notebook_trains_one_run_per_gpu_at_a_time():
 def test_finetune_notebook_keeps_wind_and_spheridiff_on_separate_gpus():
     source = notebook_source(FINETUNE_NOTEBOOK)
     for path in (CONFIG_ROOT / "experiments").glob("finetune_*.yaml"):
-        if not path.stem.startswith(("finetune_pooled", "finetune_hybrid", "finetune_wind_s_25k", "finetune_wind_m_25k", "finetune_scaled")):
+        if not path.stem.startswith(("finetune_pooled", "finetune_hybrid", "finetune_wind_s_25k", "finetune_wind_m_25k", "finetune_scaled", "finetune_wiener", "finetune_wind_s_12k5")):
             assert f'"{path.stem}"' in source
     assert "PLACEMENT = [(0, queue(WIND_EXPERIMENTS)), (1, queue(SPHERIDIFF_EXPERIMENTS))]" in source
     assert "finetune_job(name, PRETRAINED_ROOT)" in source and "ZERO_SHOT_SUFFIX" in source
@@ -453,3 +454,19 @@ def test_scale_matched_v3_notebook_runs_the_model_and_wind_s_through_all_jobs():
         assert (finetuning.data, finetuning.train) == ("era5_1p5deg_south_asia", "finetune")
         assert finetuning.pretrained == f"pilot_{variant}/ema_weights.pt"
     assert load_experiment("finetune_scaled_v3").adaptation == "delta_and_pointwise"
+
+
+def test_wiener_notebook_runs_both_sizes_at_both_budgets_and_wind_s_at_the_short_one():
+    source = notebook_source(WIENER_NOTEBOOK)
+    assert 'FIRST_GPU_VARIANTS = ["wiener_wide_25k", "wiener_small_25k"]' in source
+    assert 'SECOND_GPU_VARIANTS = ["wind_s_12k5", "wiener_wide_12k5", "wiener_small_12k5"]' in source
+    assert "gaussian_prior.py" in source and "wiener_budget_results.zip" in source
+    assert "era5_5p6deg.npz" in source and "era5_1p5deg_south_asia.npz" in source
+    variants = ["wiener_small_25k", "wiener_small_12k5", "wiener_wide_25k", "wiener_wide_12k5", "wind_s_12k5"]
+    for variant in variants:
+        pretraining, finetuning = load_experiment(f"pilot_{variant}"), load_experiment(f"finetune_{variant}")
+        steps = load_train_settings(pretraining.train).steps
+        assert (pretraining.data, pretraining.seed, steps) == ("era5_5p6deg", 42, 25000 if variant.endswith("25k") else 12500)
+        assert (finetuning.data, finetuning.train) == ("era5_1p5deg_south_asia", "finetune")
+        assert finetuning.pretrained == f"pilot_{variant}/ema_weights.pt"
+        assert finetuning.adaptation == ("full" if variant.startswith("wind") else "delta_and_pointwise")

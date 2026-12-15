@@ -1,0 +1,769 @@
+\documentclass{article}
+
+\usepackage[preprint]{neurips_2026}
+
+\makeatletter
+\renewcommand{\@notice}{}
+\makeatother
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit}
+\usepackage{hyperref}
+\usepackage{url}
+
+\hypersetup{colorlinks=true, linkcolor=blue, citecolor=blue, urlcolor=blue}
+
+\flushbottom
+\setlength{\textfloatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+\setlength{\floatsep}{5pt plus 2pt minus 2pt}
+\renewcommand{\topfraction}{0.97}
+\renewcommand{\bottomfraction}{0.90}
+\renewcommand{\textfraction}{0.03}
+\renewcommand{\floatpagefraction}{0.90}
+\setcounter{topnumber}{5}
+\setcounter{bottomnumber}{4}
+\setcounter{totalnumber}{9}
+\captionsetup{font=small,skip=3pt}
+\setlength{\tabcolsep}{4.5pt}
+
+\tikzset{
+  box/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, minimum width=4.1cm, minimum height=0.46cm, inner sep=2pt},
+  spec/.style={box, fill=blue!8},
+  grid/.style={box, fill=orange!10},
+  io/.style={box, fill=gray!10},
+  arr/.style={-{Latex[length=1.6mm]}, thin},
+  small/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, minimum width=2.2cm, minimum height=0.46cm, inner sep=2pt}
+}
+
+\title{Pilot Experiment on SpherIDiff: Spherical Weather Inverse Diffusion}
+
+\author{Daniyal Hussain Shah}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+SpherIDiff is a diffusion model for atmospheric data whose spatial operators act on the sphere, through spherical harmonics and Slepian functions, so that one pre-trained model can be adapted to a region at a finer resolution. This report follows the model from the formulation of the project proposal to its final version. At every stage, it is compared with the WIND baseline on ERA5 at 5.6 degrees and, after fine-tuning, on a patch at 1.5 degrees over South Asia, using the normalised RMSE of a forecast and of six reconstruction tasks, together with the number of parameters and the training time. The proposed formulation was limited by its band limit and was slow, and a series of amendments addressed these limits one at a time. The final model has 0.92 times the parameters of WIND-S and takes 0.93 times its time per training step. It ties WIND-S on the forecast, globally (0.457 against 0.458) and on the patch after fine-tuning (0.408 against 0.407), but it remains behind on the six reconstruction tasks, by 0.015 to 0.043 globally and by 0.002 to 0.015 on the patch. Without fine-tuning, it is better than WIND-S on all six regional tasks. Its fine-tuning trains 1.69M parameters, against 3.01M for WIND-S. Code and results are available at \url{https://github.com/syeddaniyalg/spheri-diff}.
+\end{abstract}
+
+\section{Introduction}
+
+Machine learning models for weather are usually trained on one global latitude-longitude grid, and their weights are tied to that grid. Applying such a model to a smaller region at a finer resolution then requires a new model or a new global grid. The project proposal defines SpherIDiff, a diffusion model whose spatial operators act on functions on the sphere instead of on grid cells. Its spatial weights refer to physical scales, so the same weights can be restricted to a region and adapted with few new parameters.
+
+This report describes how the proposed formulation was turned into a working model. The work proceeded in steps. The proposed model was trained and evaluated first, a limitation was identified, the model was amended, and it was evaluated again under the same conditions. Every stage is compared with a grid-based diffusion baseline in accuracy, number of parameters and training time. Section~\ref{sec:background} gives the background, Section~\ref{sec:original} the original architectures, Section~\ref{sec:question} the research question, Sections~\ref{sec:data} and~\ref{sec:config} the data and the configuration, Section~\ref{sec:first} the first experiment, Section~\ref{sec:development} the amendments, Section~\ref{sec:final} the final model, and Sections~\ref{sec:analysis} to~\ref{sec:limitations} the analysis, the conclusion and the limitations.
+
+\section{Background}
+\label{sec:background}
+
+\paragraph{Spherical harmonics and the band limit.}
+A field on the sphere can be written as a sum of spherical harmonics $Y_{\ell m}$, where the degree $\ell$ sets the spatial scale and the order $m=-\ell,\dots,\ell$ sets the orientation. Keeping the degrees $\ell<L$ gives $K=L^2$ coefficients per field, and $L$ is called the band limit. The analysis $T$ maps the grid values of a field to its coefficients, and the synthesis $S$ maps the coefficients back to the grid. A field passed through $T$ and $S$ loses all detail finer than degree $L-1$. We call the error of this band-limited field against the original data the \emph{floor}, because a model that only predicts band-limited fields cannot go below it.
+
+\paragraph{Slepian functions.}
+For a region of the sphere, the Slepian functions are the band-limited functions whose energy is most concentrated inside the region \citep{simons2006spatiospectral}. They are an orthogonal rotation $U$ of the spherical harmonics. About $M=\lceil A L^2/4\pi\rceil$ of them are well concentrated, where $A$ is the area of the region. A spectral weight $W$ learned on the globe can therefore be restricted to the region as $U_M^\top W U_M$, an $M\times M$ matrix.
+
+\paragraph{Diffusion with independent frame noise.}
+The model is trained on windows of five consecutive atmospheric states, called frames. Each frame is corrupted with its own noise level, and the network predicts the clean window \citep{ho2020denoising}. Because the noise levels are independent, the same network can treat some frames as known and others as unknown. A forecast is generated by keeping the first frame clean and denoising the other four with DDIM \citep{song2021denoising}. Reconstruction tasks add an observation $Y=A(X)+\eta$ through Moment Matching Posterior Sampling (MMPS) \citep{rozet2024learning}, which adds the gradient of the likelihood of $Y$ to every denoising step. The same trained model therefore solves all tasks without retraining.
+
+\section{Original Architectures}
+\label{sec:original}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}[t]{0.44\linewidth}
+\centering
+\begin{tikzpicture}[node distance=0.18cm]
+\node[io] (in) {Noisy input $Z=\alpha\tilde X+\beta\epsilon$ + auxiliary};
+\node[box, below=of in] (up) {Uplift, $C\to d$ channels};
+\node[spec, below=0.42cm of up] (sht) {SHT and Slepian projection};
+\node[spec, below=of sht] (g) {Spectral weight $G$ (mixes coefficients)};
+\node[spec, below=of g] (isht) {Inverse projection and ISHT};
+\node[grid, below=of isht] (mlp) {Channel MLP at every point};
+\node[grid, below=of mlp] (att) {Temporal attention at every point};
+\node[draw, dashed, rounded corners=3pt, inner sep=4pt, fit=(sht)(att), label={[font=\scriptsize]right:$\times B$}] (blk) {};
+\node[box, below=0.42cm of att] (down) {Downlift, $d\to C$};
+\node[io, below=of down] (out) {Prediction $\hat X$};
+\draw[arr] (in) -- (up); \draw[arr] (up) -- (sht); \draw[arr] (sht) -- (g); \draw[arr] (g) -- (isht);
+\draw[arr] (isht) -- (mlp); \draw[arr] (mlp) -- (att); \draw[arr] (att) -- (down); \draw[arr] (down) -- (out);
+\end{tikzpicture}
+\end{minipage}
+\hfill
+\begin{minipage}[t]{0.54\linewidth}
+\centering
+\begin{tikzpicture}[wbox/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, minimum width=2.5cm, minimum height=0.46cm, inner sep=2pt}]
+\node[wbox, fill=gray!10] (in) at (0, 0) {Noisy input $Z$ + auxiliary};
+\node[wbox] (emb) at (0, -0.8) {Patch embedding};
+\node[wbox, fill=orange!10] (e1) at (0, -1.6) {Residual blocks};
+\node[wbox, fill=orange!10] (e2) at (0, -2.4) {Residual blocks};
+\node[wbox, fill=green!10] (e3) at (0, -3.2) {Transformer blocks};
+\node[wbox, fill=green!10] (mid) at (1.75, -4.1) {Transformer bottleneck};
+\node[wbox, fill=green!10] (d3) at (3.5, -3.2) {Transformer blocks};
+\node[wbox, fill=orange!10] (d2) at (3.5, -2.4) {Residual blocks};
+\node[wbox, fill=orange!10] (d1) at (3.5, -1.6) {Residual blocks};
+\node[wbox] (proj) at (3.5, -0.8) {Output projection};
+\node[wbox, fill=gray!10] (out) at (3.5, 0) {Prediction $\hat X$};
+\draw[arr] (in) -- (emb); \draw[arr] (emb) -- (e1); \draw[arr] (e1) -- (e2); \draw[arr] (e2) -- (e3);
+\draw[arr] (e3) |- (mid); \draw[arr] (mid) -| (d3);
+\draw[arr] (d3) -- (d2); \draw[arr] (d2) -- (d1); \draw[arr] (d1) -- (proj); \draw[arr] (proj) -- (out);
+\draw[arr, dashed, gray] (e1) -- node[above, font=\tiny] {skip} (d1);
+\draw[arr, dashed, gray] (e2) -- node[above, font=\tiny] {skip} (d2);
+\draw[arr, dashed, gray] (e3) -- node[above, font=\tiny] {skip} (d3);
+\node[font=\tiny, gray, anchor=east] at (-1.3, -1.6) {fine};
+\node[font=\tiny, gray, anchor=east] at (-1.3, -3.2) {coarse};
+\node[font=\tiny, anchor=north] at (0, -4.35) {encoder};
+\node[font=\tiny, anchor=north] at (3.5, -4.35) {decoder};
+\end{tikzpicture}
+\end{minipage}
+\caption{Left: SpherIDiff as defined in the proposal. Blue stages act on spectral coefficients and orange stages act at the grid points. Right: the WIND baseline, a U-ViT. The encoder (left column) reduces the grid level by level and the decoder (right column) restores it. The two fine levels use residual convolution blocks (orange), the coarse levels use Transformer blocks over all points and frames (green), and skip connections (dashed) join matching levels.}
+\label{fig:original}
+\end{figure}
+
+\paragraph{SpherIDiff as proposed.}
+The input window is band-limited once, $\tilde X = XTS$, and the noise is sampled in the spectral domain with variance $4\pi/K$ per coefficient, which gives unit variance at every grid point. After a linear uplift from the input channels to a width $d$, each block applies three stages (Figure~\ref{fig:original}, left): a spectral stage $g = f\,T\,U_M G\,U_M^\top S$ with a learned spectral weight $G$ that mixes the coefficients of each channel, a channel MLP at every grid point, and a temporal attention over the five frames at every grid point. During pre-training the region is the whole sphere, so $U_M=I$ and $G$ is a dense $K\times K$ matrix that is shared by all channels. The widths rise towards a bottleneck and fall again, and a final linear downlift gives the prediction. The network is not told the noise level of each frame. For a region, the proposal keeps the pre-trained weight $W_0$ frozen and trains a low-rank update, $W=W_0+AB$ with $A\in\mathbb{R}^{K\times M}$ and $B\in\mathbb{R}^{M\times K}$.
+
+\paragraph{The baseline.}
+The baseline is WIND \citep{aich2026wind}, a diffusion model on the latitude-longitude grid with the same training objective and inference procedure. Its network is a U-ViT \citep{bao2023all} (Figure~\ref{fig:original}, right). The two finer levels use residual convolution blocks, the two coarser levels use Transformer blocks that attend over all points and frames, and skip connections join matching encoder and decoder levels. Its noise is white noise on the grid, and it is not told the noise level either. We use our re-implementation at two small sizes: WIND-S with the widths 64, 128, 128 and 128, and WIND-M with 64, 128, 256 and 256.
+
+\section{Research Question}
+\label{sec:question}
+
+The proposal asks whether a diffusion model with spatial operators on the sphere can make a unified weather model practical for regional tasks. In this report the question has two parts.
+\begin{enumerate}
+  \item Can SpherIDiff reach the accuracy of a grid-based baseline on forecasting and reconstruction tasks, with fewer parameters and no more training time?
+  \item Can it be transferred to a regional grid at a finer resolution by adapting only its spectral weights in the Slepian basis of the region, and how well does it transfer before any training on that grid?
+\end{enumerate}
+
+\section{Dataset}
+\label{sec:data}
+
+Both datasets are ERA5 reanalysis from WeatherBench~2, on equiangular grids that include the poles (Table~\ref{tab:data}). Each sample is a window of five frames, 6 hours apart. The model predicts the 25 channels of Table~\ref{tab:channels}. It also receives 10 auxiliary channels that are not predicted: three static fields (land-sea mask, soil type and surface geopotential), three position features ($\sin\phi$, $\cos\phi\cos\lambda$ and $\cos\phi\sin\lambda$ for latitude $\phi$ and longitude $\lambda$), and four time features (the sine and cosine of the fraction of the year and of the local time of day). Precipitation is transformed as $\log_{10}(1000x+1)$, and every channel is standardised with the mean and standard deviation of the global training years.
+
+\begin{table}[H]
+\centering
+\caption{The two datasets.}
+\label{tab:data}
+\footnotesize
+\begin{tabular}{lll}
+\toprule
+Property & Global dataset & Regional dataset \\
+\midrule
+Source & ERA5, WeatherBench 2 & ERA5, WeatherBench 2 \\
+Grid & $32\times64$, about 5.6 degrees & $16\times16$ at 1.5 degrees \\
+Coverage & whole globe & 18.0 to 40.5 N, 58.5 to 81.0 E (South Asia) \\
+Time step and window & 6 hours, 5 frames & 6 hours, 5 frames \\
+Training / validation / test & 2010--2019 / 2020 / 2021 & 2017--2019 / 2020 / 2021 \\
+Normalisation & global training years & copied from the global dataset \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Experimental Configuration}
+\label{sec:config}
+
+\begin{table}[H]
+\centering
+\caption{The 25 predicted channels.}
+\label{tab:channels}
+\footnotesize
+\begin{tabular}{llr}
+\toprule
+Variable & Levels & Channels \\
+\midrule
+Geopotential & 250, 500, 700, 850 hPa & 4 \\
+Temperature & 250, 500, 700, 850 hPa & 4 \\
+Specific humidity & 250, 500, 700, 850 hPa & 4 \\
+Zonal wind ($u$) & 250, 500, 700, 850 hPa & 4 \\
+Meridional wind ($v$) & 250, 500, 700, 850 hPa & 4 \\
+2 m temperature, mean sea level pressure & surface & 2 \\
+10 m zonal wind, 10 m meridional wind & surface & 2 \\
+Total precipitation over 6 hours & surface & 1 \\
+\midrule
+Total & & 25 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All models use the settings of Table~\ref{tab:config}. The first experiment trained for 45,000 steps; every later comparison uses 25,000 steps of pre-training, for the reason given in Section~\ref{sec:budget}, and 5,000 steps of fine-tuning on the regional dataset.
+
+\begin{table}[H]
+\centering
+\caption{Training and evaluation settings.}
+\label{tab:config}
+\footnotesize
+\begin{tabular}{ll}
+\toprule
+Setting & Value \\
+\midrule
+Optimiser & AdamW, learning rate $3\times10^{-4}$, no weight decay \\
+Schedule & cosine with 5\% warmup, minimum $10^{-6}$ \\
+Batch size, gradient clipping, EMA decay & 16, 0.8, 0.999 \\
+Pre-training / fine-tuning steps & 25,000 (45,000 in the first experiment) / 5,000 \\
+Precision, random seed & 16-bit mixed precision, 42 \\
+Validation during training & 32 windows of 2020, 3 members, 15 DDIM steps \\
+Final evaluation & 64 windows of 2021, 5 members, 15 DDIM steps \\
+Hardware & NVIDIA T4 (16 GB) on Kaggle, one model per GPU \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Tasks and measure.}
+The final evaluation uses the test year 2021. The \emph{forecast} keeps the first frame and generates 20 frames (5 days) in rolls of four. Six reconstruction tasks are solved with MMPS: \emph{spatial reconstruction} from 5\% of the grid points, \emph{spatial downsampling} from averages over $4\times4$ cells, \emph{temporal reconstruction} from the first and last frame of the window, \emph{temporal downsampling} from the mean over the five frames, and their spatiotemporal versions, from the space-time average over $4\times4$ cells and five frames, and from 5\% of all grid points and frames. The measure is the normalised RMSE (nRMSE): the area-weighted RMSE of the ensemble mean on standardised fields, averaged over the 25 channels, and for the tasks computed on the unobserved entries only. Each task also has a \emph{task reference}, a simple estimate built from the observation without any model (nearest-neighbour upsampling, linear interpolation between the observed frames, repetition of the mean, or the channel mean at unobserved points). Fine-tuned models are evaluated in the same way on the regional dataset, and \emph{zero-shot} results apply the transferred weights to the patch without any training.
+
+\paragraph{Cost.}
+Each section reports the parameters, the median time per training step and the total training time, for pre-training and for fine-tuning. For fine-tuning, \emph{total params} counts all weights of the regional model, frozen and trained, and \emph{trainable} counts those that are trained. Every experiment ran in its own Kaggle session. Each comparison uses the WIND-S run of 25,000 steps; in the final comparison, WIND-S was trained again in the same session as SpherIDiff. Step times of the same model differed between sessions by a few percent (0.107 to 0.113 seconds for WIND-S).
+
+\section{First Experiment}
+\label{sec:first}
+
+The first SpherIDiff follows the proposal: four blocks with the widths 128, 256, 256, 256 and 128, a dense spectral weight in each block, and the band limit $L=16$ from the sampling rule of the proposal. It was trained for 45,000 steps together with WIND-S and WIND-M. For the regional dataset, the spectral weights were restricted to $M=45$ Slepian functions at the regional band limit 61, and the restricted weight was kept frozen while an $M\times M$ update and the pointwise layers were trained.
+
+\begin{table}[H]
+\centering
+\caption{Cost of the first experiment. Pre-training ran for 45,000 steps; fine-tuning ran for 5,000 steps from the 22,500-step checkpoint. Params: total parameters in pre-training; fine-tuning lists the total and the trained parameters. Times are in minutes on one T4. Evaluation is the final protocol.}
+\label{tab:first-cost}
+\footnotesize
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{Pre-training} & \multicolumn{4}{c}{Fine-tuning (params: total, trained)} & \multicolumn{2}{c}{Eval. (min)} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-8} \cmidrule(lr){9-10}
+Cost & Params & s/step & Min & Total & Trained & s/step & Min & Global & Regional \\
+\midrule
+WIND-S & 3.01M & 0.113 & 84.7 & 3.01M & 3.01M & 0.033 & 3.1 & 14.9 & 5.7 \\
+WIND-M & 7.34M & 0.131 & 98.0 & 7.34M & 7.34M & 0.031 & 2.9 & 21.1 & 5.8 \\
+SpherIDiff, $L=16$ & 1.60M & 0.511 & 383.9 & 1.36M & 1.35M & 0.060 & 5.0 & 72.3 & 8.8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{nRMSE of the first experiment (lower is better). The best model value in each column is in bold. Sp.: spatial, Temp.: temporal, S-t: spatiotemporal, rec.: reconstruction, down.: downsampling.}
+\label{tab:first}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+nRMSE & Forecast & Sp. rec. & Sp. down. & Temp. rec. & Temp. down. & S-t down. & S-t rec. \\
+\midrule
+\multicolumn{8}{l}{\emph{Pre-training, global test year}} \\
+\quad WIND-S & 0.422 & 0.457 & 0.342 & 0.224 & 0.217 & 0.383 & 0.332 \\
+\quad WIND-M & \textbf{0.400} & \textbf{0.442} & \textbf{0.334} & \textbf{0.199} & \textbf{0.206} & \textbf{0.377} & \textbf{0.319} \\
+\quad SpherIDiff, $L=16$ & 0.455 & 0.506 & 0.414 & 0.344 & 0.363 & 0.436 & 0.433 \\
+\quad Task reference & -- & 0.983 & 0.579 & 0.271 & 0.270 & 0.592 & 0.982 \\
+\midrule
+\multicolumn{8}{l}{\emph{Fine-tuning, regional test year}} \\
+\quad WIND-S & 0.407 & 0.340 & 0.236 & 0.250 & 0.226 & 0.280 & 0.276 \\
+\quad WIND-M & \textbf{0.391} & \textbf{0.328} & \textbf{0.230} & \textbf{0.237} & \textbf{0.213} & \textbf{0.272} & \textbf{0.266} \\
+\quad SpherIDiff, $L=16$ & 0.470 & 0.392 & 0.306 & 0.312 & 0.297 & 0.332 & 0.341 \\
+\quad Task reference & -- & 0.956 & 0.319 & 0.271 & 0.225 & 0.354 & 0.953 \\
+\midrule
+\multicolumn{8}{l}{\emph{Zero-shot, regional test year}} \\
+\quad WIND-S & 1.356 & 1.154 & 0.931 & 0.743 & 0.594 & 0.962 & 1.024 \\
+\quad WIND-M & 1.352 & 1.240 & 0.849 & 0.609 & 0.598 & 0.904 & 1.035 \\
+\quad SpherIDiff, $L=16$ & \textbf{0.798} & \textbf{0.668} & \textbf{0.396} & \textbf{0.346} & \textbf{0.312} & \textbf{0.414} & \textbf{0.471} \\
+\quad Task reference & -- & 0.956 & 0.319 & 0.271 & 0.225 & 0.354 & 0.953 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+SpherIDiff had about half the parameters of WIND-S but needed 4.5 times its time per step (Table~\ref{tab:first-cost}). It was behind WIND-S in all seven global columns and all seven regional columns after fine-tuning (Table~\ref{tab:first}). The largest gaps were on the temporal tasks, where it was also worse than the task reference (0.344 and 0.363 against 0.271 and 0.270). Without fine-tuning, the picture was reversed: SpherIDiff was far better than both WIND models in all seven regional columns, for example 0.798 against 1.356 on the forecast. Its spectral weights transferred to the new grid, while the grid weights of WIND did not. The validation curves (Figure~\ref{fig:curves}, left) show that SpherIDiff learned faster than WIND-S at the start (0.419 against 0.554 after 2,250 steps), then levelled off, and WIND-S passed it between 6,750 and 9,000 steps.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{figures/fig_curves.pdf}
+\caption{Validation nRMSE during pre-training. Left: the first experiment. Right: the final model against WIND-S, trained in the same session.}
+\label{fig:curves}
+\end{figure}
+
+\section{Development of the Model}
+\label{sec:development}
+
+\subsection{Band limit}
+\label{sec:bandlimit}
+
+The sampling rule of the proposal, $L=\min(\lfloor (H+1)/2\rfloor, \lfloor W/2\rfloor+1)$, gives $L=16$ on the $32\times64$ grid. At this band limit the floor is 0.274 (Table~\ref{tab:floor}), above the validation error of WIND-S (0.250 after 45,000 steps). A model limited to $L=16$ cannot reach the baseline, however well it is trained.
+
+The rule comes from computing each coefficient as a weighted sum over the grid, $c = B^\top P f$, where $B$ holds the harmonics at the grid points and $P$ the area weights. This sum is exact only for $L\le 16$. We instead \emph{fit} the coefficients by weighted least squares, choosing the $c$ that minimises the area-weighted error $\lVert f-Bc\rVert^2$ between the grid values and the fitted field. Setting the gradient of this error to zero gives
+\begin{equation}
+  c = (B^\top P B)^{-1} B^\top P f .
+\end{equation}
+The matrix $B^\top P B$ holds the inner products of the harmonics on the grid. When the weighted sum is exact it equals the identity, and the fit reduces to the rule of the proposal. For larger $L$ the harmonics overlap on the grid, and the inverse removes this overlap. The fit has a unique solution as long as no combination of harmonics is zero at every grid point. On the $32\times64$ grid with poles this holds up to $L=31$ ($K=961$ coefficients for 2,048 points). The analysis matrix is computed once, so the model is not slower. The same fit raised the regional band limit from 61 to 120, and the floor on the patch from 0.208 to 0.073.
+
+\begin{table}[H]
+\centering
+\caption{Floor of the band-limited data on the global grid (nRMSE, one year of data).}
+\label{tab:floor}
+\footnotesize
+\begin{tabular}{lrrrrrr}
+\toprule
+Band limit $L$ & 16 & 20 & 24 & 28 & 30 & 31 \\
+Coefficients $K=L^2$ & 256 & 400 & 576 & 784 & 900 & 961 \\
+Floor & 0.274 & 0.212 & 0.165 & 0.128 & 0.110 & 0.101 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The budget of 25,000 steps}
+\label{sec:budget}
+
+To fix a shorter budget, the 45,000-step runs were branched at 11,250, 22,500 and 33,750 steps, and each branch continued for 15\% more steps while its learning rate fell to the minimum. The cooled branch shows the error a run of that length would reach (Table~\ref{tab:cooldown}). No model had fully converged by 25,000 steps: about 38,800 steps were needed to come within 0.002 of the full run. By about 26,000 steps, however, most of the improvement had happened, and the remaining gain was small for every model (0.006 for SpherIDiff and 0.009 to 0.010 for WIND). Since the remainder is small and of similar size for both models, and slightly larger for WIND, all later comparisons use 25,000 steps.
+
+\begin{table}[H]
+\centering
+\caption{Validation nRMSE of the cooled branches, minus that of the full 45,000-step run.}
+\label{tab:cooldown}
+\footnotesize
+\begin{tabular}{lrrr}
+\toprule
+Model & Branch at 11,250 & Branch at 22,500 & Branch at 33,750 \\
+\midrule
+SpherIDiff, $L=16$ & $+0.026$ & $+0.006$ & $+0.001$ \\
+WIND-S & $+0.053$ & $+0.010$ & $+0.001$ \\
+WIND-M & $+0.042$ & $+0.009$ & $+0.001$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{SpherIDiff at band limit 31}
+
+At $L=31$ a dense spectral weight has 923,521 entries per block. To keep the model below the size of WIND-S, this model used a low-rank weight $W=D+PQ^\top$ with a diagonal $D$ and rank 32. The regional band limit stayed at 61.
+
+Compared with the first model, the temporal tasks improved clearly (Table~\ref{tab:l31}, 0.255 and 0.267 against 0.344 and 0.363), and temporal reconstruction came close to WIND-S (0.248). The forecast and the spatial tasks remained well behind, and the model lost to WIND-S in all fourteen columns. Its cost was the main problem: 0.849 seconds per step, eight times that of WIND-S (Table~\ref{tab:l31-cost}).
+
+\begin{table}[H]
+\centering
+\caption{Cost at band limit 31, both models pre-trained for 25,000 steps. Times are in minutes on one T4.}
+\label{tab:l31-cost}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{Pre-training} & \multicolumn{4}{c}{Fine-tuning (params: total, trained)} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-8}
+Cost & Params & s/step & Min & Total & Trained & s/step & Min \\
+\midrule
+WIND-S & 3.01M & 0.107 & 44.3 & 3.01M & 3.01M & 0.029 & 2.5 \\
+SpherIDiff, $L=31$ & 1.59M & 0.849 & 352.6 & 1.36M & 1.35M & 0.060 & 5.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{nRMSE at band limit 31. The best model value per column is in bold; the task references are in Table~\ref{tab:first}.}
+\label{tab:l31}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+nRMSE & Forecast & Sp. rec. & Sp. down. & Temp. rec. & Temp. down. & S-t down. & S-t rec. \\
+\midrule
+\multicolumn{8}{l}{\emph{Pre-training, global test year}} \\
+\quad WIND-S & \textbf{0.459} & \textbf{0.464} & \textbf{0.349} & \textbf{0.248} & \textbf{0.231} & \textbf{0.389} & \textbf{0.344} \\
+\quad SpherIDiff, $L=31$ & 0.480 & 0.572 & 0.456 & 0.255 & 0.267 & 0.479 & 0.443 \\
+\midrule
+\multicolumn{8}{l}{\emph{Fine-tuning, regional test year}} \\
+\quad WIND-S & \textbf{0.406} & \textbf{0.342} & \textbf{0.238} & \textbf{0.254} & \textbf{0.228} & \textbf{0.282} & \textbf{0.277} \\
+\quad SpherIDiff, $L=31$ & 0.467 & 0.395 & 0.304 & 0.315 & 0.296 & 0.332 & 0.343 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Compute and parameters}
+
+SpherIDiff had far fewer parameters than WIND-S at every stage so far, yet it was much slower. The reason is where the work is done. Every SpherIDiff block ran at all 2,048 grid points and transformed every channel to and from 961 coefficients, while WIND reduces its grid at each level and runs its widest layers on the coarsest grid. The parameters of SpherIDiff were few, but each of them was applied to a large tensor. The next change therefore targeted the grid size, not the parameter count.
+
+\subsection{Spectral downsampling}
+
+The pooled model runs its blocks at three levels, like WIND: $32\times64$ with $L=31$, $16\times32$ with $L=15$, and $8\times16$ with $L=7$, with the widths 64, 128 and 256. Pooling keeps the coefficients below the band limit of the coarser level and synthesises them on the coarser grid; unpooling does the reverse, and skip connections join matching levels. Since the coarse levels have few coefficients, each level uses a dense spectral weight again, and the spectral stages run in 16-bit precision. From here on, the regional band limit is 120, which gives $M=175$, 44 and 11 Slepian functions for the three levels.
+
+\begin{table}[H]
+\centering
+\caption{Cost with spectral downsampling. Times are in minutes on one T4.}
+\label{tab:pool-cost}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{Pre-training} & \multicolumn{4}{c}{Fine-tuning (params: total, trained)} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-8}
+Cost & Params & s/step & Min & Total & Trained & s/step & Min \\
+\midrule
+WIND-S & 3.01M & 0.107 & 44.3 & 3.01M & 3.01M & 0.029 & 2.5 \\
+SpherIDiff, $L=31$ & 1.59M & 0.849 & 352.6 & 1.36M & 1.35M & 0.060 & 5.0 \\
+Pooled & 2.66M & 0.179 & 74.5 & 0.84M & 0.77M & 0.028 & 2.5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{nRMSE with spectral downsampling. The best model value per column is in bold; the task references are in Table~\ref{tab:first}.}
+\label{tab:pool}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+nRMSE & Forecast & Sp. rec. & Sp. down. & Temp. rec. & Temp. down. & S-t down. & S-t rec. \\
+\midrule
+\multicolumn{8}{l}{\emph{Pre-training, global test year}} \\
+\quad WIND-S & \textbf{0.459} & \textbf{0.464} & \textbf{0.349} & \textbf{0.248} & \textbf{0.231} & \textbf{0.389} & \textbf{0.344} \\
+\quad SpherIDiff, $L=31$ & 0.480 & 0.572 & 0.456 & 0.255 & 0.267 & 0.479 & 0.443 \\
+\quad Pooled & 0.555 & 0.561 & 0.445 & 0.295 & 0.295 & 0.470 & 0.449 \\
+\midrule
+\multicolumn{8}{l}{\emph{Fine-tuning, regional test year}} \\
+\quad WIND-S & \textbf{0.406} & \textbf{0.342} & \textbf{0.238} & \textbf{0.254} & \textbf{0.228} & \textbf{0.282} & \textbf{0.277} \\
+\quad SpherIDiff, $L=31$ & 0.467 & 0.395 & 0.304 & 0.315 & 0.296 & 0.332 & 0.343 \\
+\quad Pooled & 0.452 & 0.389 & 0.265 & 0.272 & 0.246 & 0.299 & 0.323 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Downsampling made the model 4.7 times faster (0.180 against 0.849 seconds per step), at 1.7 times the step time of WIND-S. It cost accuracy on the global forecast (0.555 against 0.480) and on the two temporal tasks (0.295 against 0.255 and 0.267), while the spatial tasks improved slightly. All seven regional columns improved, partly because of the higher regional band limit. The pooled model was the base for all later changes.
+
+\subsection{Noise level and a local operator}
+
+Two small changes came first. A per-channel filter $\kappa_c(\ell,m)$ was added to the shared spectral weight, so that each channel has its own weight for every coefficient. The noise level of each frame was given to the network through a small embedding. This departs from the proposal, where the network infers the noise level itself: a spectral stage followed by pointwise layers cannot easily measure the noise level of a whole frame. Together they improved the forecast from 0.555 to 0.491 (Table~\ref{tab:disco}).
+
+A spectral stage acts on the whole sphere at once and has no notion of neighbouring points. The next change added a local operator, a discrete-continuous (DISCO) convolution on the sphere \citep{ocampo2023scalable}, at the end of the two blocks of the finest level. Its kernel at each point is built from four fixed functions of the distance and direction to the neighbours within a radius of about 5.8 degrees: a central bump, a ring, and the ring weighted by the east-west and the north-south direction. A learned matrix combines these four local quantities over all channels. Because the radius is fixed in degrees, the same weights define the same physical operator on the global grid and on the patch.
+
+\begin{table}[H]
+\centering
+\caption{Cost with the noise level and the local operator. Times are in minutes on one T4.}
+\label{tab:disco-cost}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{Pre-training} & \multicolumn{4}{c}{Fine-tuning (params: total, trained)} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-8}
+Cost & Params & s/step & Min & Total & Trained & s/step & Min \\
+\midrule
+WIND-S & 3.01M & 0.107 & 44.3 & 3.01M & 3.01M & 0.029 & 2.5 \\
+Pooled & 2.66M & 0.179 & 74.5 & 0.84M & 0.77M & 0.028 & 2.5 \\
++ filters, noise level & 2.93M & 0.162 & 67.3 & 7.29M & 0.78M & 0.028 & 2.4 \\
++ DISCO & 2.96M & 0.212 & 88.9 & 7.32M & 0.81M & 0.038 & 3.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{nRMSE with the noise level and the local operator. The best model value per column is in bold; the task references are in Table~\ref{tab:first}.}
+\label{tab:disco}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+nRMSE & Forecast & Sp. rec. & Sp. down. & Temp. rec. & Temp. down. & S-t down. & S-t rec. \\
+\midrule
+\multicolumn{8}{l}{\emph{Pre-training, global test year}} \\
+\quad WIND-S & \textbf{0.459} & \textbf{0.464} & \textbf{0.349} & \textbf{0.248} & \textbf{0.231} & \textbf{0.389} & \textbf{0.344} \\
+\quad Pooled & 0.555 & 0.561 & 0.445 & 0.295 & 0.295 & 0.470 & 0.449 \\
+\quad + filters, noise level & 0.491 & 0.548 & 0.444 & 0.291 & 0.284 & 0.472 & 0.437 \\
+\quad + DISCO & 0.485 & 0.506 & 0.407 & 0.286 & 0.284 & 0.446 & 0.398 \\
+\midrule
+\multicolumn{8}{l}{\emph{Fine-tuning, regional test year}} \\
+\quad WIND-S & \textbf{0.406} & \textbf{0.342} & \textbf{0.238} & \textbf{0.254} & \textbf{0.228} & \textbf{0.282} & \textbf{0.277} \\
+\quad Pooled & 0.452 & 0.389 & 0.265 & 0.272 & 0.246 & 0.299 & 0.323 \\
+\quad + filters, noise level & 0.462 & 0.377 & 0.263 & 0.271 & 0.245 & 0.299 & 0.314 \\
+\quad + DISCO & 0.458 & 0.364 & 0.260 & 0.268 & 0.243 & 0.295 & 0.308 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The DISCO convolution gave the largest gain on the spatial tasks so far (spatial reconstruction 0.548 to 0.506, spatiotemporal reconstruction 0.437 to 0.398) and improved thirteen of the fourteen columns over the model without it, with the fourteenth unchanged, at 30\% more time per step. With per-channel filters, each channel keeps its own frozen $M\times M$ restricted weight on the patch, so the regional models of both variants hold about 7.3M weights in total. Only 0.78M (filters and noise level) and 0.81M (with DISCO) of them are trained.
+
+\subsection{Channel mixing instead of mode mixing}
+
+The spectral weight so far mixed the $K$ coefficients of each channel with one matrix shared by all channels. It could move information between degrees and orders, but it could not combine different variables. Channel mixing reverses this. For each degree $\ell$, one $d\times d$ matrix mixes the channels, and the same matrix acts on all $2\ell+1$ orders of that degree. For a field whose statistics do not depend on position or orientation, this is the form of the best linear denoiser: different degrees do not interact, and correlated variables help to denoise each other.
+
+Giving each of the 31 degrees its own $d\times d$ matrix would be costly, and neighbouring scales would be treated as unrelated. The model therefore learns a few matrices at chosen degrees, called \emph{knots} (eight at the finest level), and the matrix of any degree in between is a linear interpolation of its two nearest knots. The weights then change smoothly from large to small scales. On the patch, the degrees above 30 were never seen in pre-training, so new knots above degree 30 give these finer scales their own trainable matrices, while the pre-trained knots stay frozen.
+
+\begin{table}[H]
+\centering
+\caption{Cost with channel mixing. Times are in minutes on one T4.}
+\label{tab:cm-cost}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{Pre-training} & \multicolumn{4}{c}{Fine-tuning (params: total, trained)} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-8}
+Cost & Params & s/step & Min & Total & Trained & s/step & Min \\
+\midrule
+WIND-S & 3.01M & 0.107 & 44.3 & 3.01M & 3.01M & 0.029 & 2.5 \\
++ DISCO & 2.96M & 0.212 & 88.9 & 7.32M & 0.81M & 0.038 & 3.2 \\
+Channel mixing & 2.42M & 0.205 & 85.4 & 4.15M & 2.48M & 0.054 & 4.5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{nRMSE with channel mixing. The best model value per column is in bold; the task references are in Table~\ref{tab:first}.}
+\label{tab:cm}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+nRMSE & Forecast & Sp. rec. & Sp. down. & Temp. rec. & Temp. down. & S-t down. & S-t rec. \\
+\midrule
+\multicolumn{8}{l}{\emph{Pre-training, global test year}} \\
+\quad WIND-S & \textbf{0.459} & \textbf{0.464} & \textbf{0.349} & \textbf{0.248} & \textbf{0.231} & \textbf{0.389} & \textbf{0.344} \\
+\quad + DISCO & 0.485 & 0.506 & 0.407 & 0.286 & 0.284 & 0.446 & 0.398 \\
+\quad Channel mixing & 0.499 & 0.484 & 0.396 & 0.267 & 0.280 & 0.437 & 0.377 \\
+\midrule
+\multicolumn{8}{l}{\emph{Fine-tuning, regional test year}} \\
+\quad WIND-S & \textbf{0.406} & 0.342 & \textbf{0.238} & \textbf{0.254} & \textbf{0.228} & \textbf{0.282} & \textbf{0.277} \\
+\quad + DISCO & 0.458 & 0.364 & 0.260 & 0.268 & 0.243 & 0.295 & 0.308 \\
+\quad Channel mixing & 0.438 & \textbf{0.340} & 0.251 & 0.264 & 0.247 & 0.285 & 0.287 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Channel mixing improved all six global tasks and six of the seven regional columns with fewer parameters (2.42M against 2.96M), while the global forecast was slightly worse (0.499 against 0.485). The regional forecast came within 0.032 of WIND-S. Fine-tuning became more expensive, because the new knots are trained: 2.48M trainable parameters against 0.81M.
+
+\subsection{The error floor: complete noise}
+
+Until now, the target of training was the band-limited data, as in the proposal. The floor of 0.101 at $L=31$ was therefore built into every prediction. With \emph{complete noise}, the noise covers the band-limited coefficients as before and adds white noise for the part of the grid that the band limit cannot represent. The target becomes the raw data, so the model can also predict detail finer than its band limit.
+
+The proposal sampled the noise in closed form in the spectral domain, $\epsilon=\tilde\epsilon S$ with $\tilde\epsilon\sim\mathcal{N}(0,\tfrac{4\pi}{K}I_K)$, so it had no part above the band limit. Complete noise is sampled in two parts, one on the grid and one in the spectral domain, for every frame at every training step and at the start of sampling:
+\begin{equation}
+  \epsilon = \underbrace{(I - S T)\,g}_{\text{grid part above the band}} \; + \; \underbrace{\sigma\, c\, S}_{\text{spectral part}}, \qquad g\sim\mathcal{N}(0,I_{HW}), \quad c\sim\mathcal{N}(0,I_K).
+\end{equation}
+The first term is white grid noise with its band-limited part removed, which leaves exactly the part that the band limit cannot represent. The second term is isotropic spectral noise, as in the proposal, and its variance is the same at every point of the sphere (0.60). The grid part is not isotropic. It is white on the grid, and the grid points are denser near the poles, so its variance at a point falls from 0.99 at the poles to 0.26 near the equator. Only the part of the noise inside the band limit is isotropic. The covariance used in MMPS is changed in the same way.
+
+Complete noise improved the global forecast from 0.499 to 0.468 and the regional forecast from 0.438 to 0.409, and it improved both temporal tasks in both settings. It made the spatial and spatiotemporal tasks worse globally (spatial reconstruction 0.484 to 0.504) and spatial reconstruction worse regionally (0.340 to 0.387). The cost did not change.
+
+\begin{table}[H]
+\centering
+\caption{Cost with complete noise. Times are in minutes on one T4.}
+\label{tab:cn-cost}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{Pre-training} & \multicolumn{4}{c}{Fine-tuning (params: total, trained)} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-8}
+Cost & Params & s/step & Min & Total & Trained & s/step & Min \\
+\midrule
+WIND-S & 3.01M & 0.107 & 44.3 & 3.01M & 3.01M & 0.029 & 2.5 \\
+Channel mixing & 2.42M & 0.205 & 85.4 & 4.15M & 2.48M & 0.054 & 4.5 \\
++ complete noise & 2.42M & 0.209 & 87.4 & 4.15M & 2.48M & 0.055 & 4.6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{nRMSE with complete noise. The best model value per column is in bold; the task references are in Table~\ref{tab:first}.}
+\label{tab:cn}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+nRMSE & Forecast & Sp. rec. & Sp. down. & Temp. rec. & Temp. down. & S-t down. & S-t rec. \\
+\midrule
+\multicolumn{8}{l}{\emph{Pre-training, global test year}} \\
+\quad WIND-S & \textbf{0.459} & \textbf{0.464} & \textbf{0.349} & \textbf{0.248} & \textbf{0.231} & \textbf{0.389} & \textbf{0.344} \\
+\quad Channel mixing & 0.499 & 0.484 & 0.396 & 0.267 & 0.280 & 0.437 & 0.377 \\
+\quad + complete noise & 0.468 & 0.504 & 0.403 & 0.263 & 0.273 & 0.444 & 0.395 \\
+\midrule
+\multicolumn{8}{l}{\emph{Fine-tuning, regional test year}} \\
+\quad WIND-S & \textbf{0.406} & 0.342 & \textbf{0.238} & 0.254 & 0.228 & \textbf{0.282} & \textbf{0.277} \\
+\quad Channel mixing & 0.438 & \textbf{0.340} & 0.251 & 0.264 & 0.247 & 0.285 & 0.287 \\
+\quad + complete noise & 0.409 & 0.387 & 0.243 & \textbf{0.248} & \textbf{0.226} & 0.289 & 0.288 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The Scale-Matched model}
+
+The Scale-Matched model rearranges the blocks so that each operation runs on the level where its cost is low and its effect is needed. The three levels have 2,048, 512 and 128 points.
+\begin{itemize}
+  \item \textbf{Skip before the block.} The skip connection of each level is added before its decoder block instead of after it. Before this change, the finest decoder block never saw the features of the encoder.
+  \item \textbf{Finest level (2,048 points): no attention.} The temporal attention per point was the most expensive stage, because it runs once for every grid point. The finest level keeps channel mixing, a channel MLP and the DISCO convolution. The DISCO kernel has a radius of about one cell of this grid, so it describes the finest local detail, which exists only on this level.
+  \item \textbf{Middle level (512 points): temporal attention per point.} The frames exchange information here at a quarter of the cost of the finest level.
+  \item \textbf{Coarsest level (128 points): attention over all points and frames.} With $128\times5=640$ tokens, an attention between every pair of points and frames is affordable. It connects distant regions and different times in one step. Each point is weighted by its area on the sphere, so the many points near the poles do not dominate.
+  \item \textbf{Noise level.} The noise level of each frame conditions the channel MLP of every block through a scale and a shift.
+  \item \textbf{Fine-tuning.} Only the $M\times M$ Slepian updates and the pointwise layers are trained (1.06M parameters); no new knots are added.
+\end{itemize}
+
+The rearrangement cut the time per step by 41\% (0.124 against 0.209 seconds) and brought the global forecast level with WIND-S (0.460 against 0.459). It improved three of the six global tasks and left one unchanged, but both temporal tasks became worse, temporal reconstruction by much (0.263 to 0.332). The regional results were worse in all seven columns, with 1.06M instead of 2.48M trained parameters.
+
+\begin{table}[H]
+\centering
+\caption{Cost of the Scale-Matched model. Times are in minutes on one T4.}
+\label{tab:sm-cost}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{Pre-training} & \multicolumn{4}{c}{Fine-tuning (params: total, trained)} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-8}
+Cost & Params & s/step & Min & Total & Trained & s/step & Min \\
+\midrule
+WIND-S & 3.01M & 0.107 & 44.3 & 3.01M & 3.01M & 0.029 & 2.5 \\
++ complete noise & 2.42M & 0.209 & 87.4 & 4.15M & 2.48M & 0.055 & 4.6 \\
+Scale-Matched & 2.60M & 0.124 & 51.6 & 4.24M & 1.06M & 0.033 & 2.9 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{nRMSE of the Scale-Matched model. The best model value per column is in bold; the task references are in Table~\ref{tab:first}.}
+\label{tab:sm}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+nRMSE & Forecast & Sp. rec. & Sp. down. & Temp. rec. & Temp. down. & S-t down. & S-t rec. \\
+\midrule
+\multicolumn{8}{l}{\emph{Pre-training, global test year}} \\
+\quad WIND-S & \textbf{0.459} & \textbf{0.464} & \textbf{0.349} & \textbf{0.248} & \textbf{0.231} & \textbf{0.389} & \textbf{0.344} \\
+\quad + complete noise & 0.468 & 0.504 & 0.403 & 0.263 & 0.273 & 0.444 & 0.395 \\
+\quad Scale-Matched & 0.460 & 0.474 & 0.390 & 0.332 & 0.282 & 0.430 & 0.395 \\
+\midrule
+\multicolumn{8}{l}{\emph{Fine-tuning, regional test year}} \\
+\quad WIND-S & \textbf{0.406} & \textbf{0.342} & \textbf{0.238} & 0.254 & 0.228 & \textbf{0.282} & \textbf{0.277} \\
+\quad + complete noise & 0.409 & 0.387 & 0.243 & \textbf{0.248} & \textbf{0.226} & 0.289 & 0.288 \\
+\quad Scale-Matched & 0.437 & 0.390 & 0.260 & 0.279 & 0.236 & 0.307 & 0.312 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{The Final Model}
+\label{sec:final}
+
+The final model keeps the Scale-Matched design and combines all earlier changes: the band limit 31 by least squares, three spectral levels, channel mixing with knots, the DISCO convolution, complete noise, and noise-level conditioning. Three changes complete it.
+\begin{itemize}
+  \item \textbf{Two-path pooling.} In the Scale-Matched model, pooling kept only the coefficients below the coarser band limit. Everything finer was discarded, so fine detail never reached the coarser levels, where the frames interact. Pooling now adds two paths:
+  \begin{equation}
+    \text{Pool}(f) = \underbrace{\text{Trunc}(f)\,A}_{\text{spectral path}} \; + \; \underbrace{\textstyle\sum_{j=1}^{4} (K_j f)\,B_j}_{\text{local path}} .
+  \end{equation}
+  The spectral path keeps the degrees below the coarser band limit and synthesises them on the coarser grid, as before. The local path evaluates the four DISCO kernel functions $K_j$ (centre, ring, and the ring weighted by the east-west and north-south direction) at every coarse point, over the fine points around it. This gives each coarse point the local mean, the two slopes and a measure of curvature of its neighbourhood. $A$ and $B_j$ are learned channel matrices, and $B_j$ starts at zero. A coarse point replaces four fine points and receives four numbers per channel, so the detail can be carried in the channels instead of being discarded. A check on the $32\times64$ grid confirms that the two paths together keep every distinct grid value (rank 1,922 of 2,048; the 126 missing directions are repeated points on the two pole rows). Unpooling mirrors this with spectral synthesis and the transposed kernels.
+  \item \textbf{Fewer stages.} The encoder block of the finest level is removed, because its output was truncated by pooling anyway, and the temporal attention per point is kept only in the decoder block of the middle level.
+  \item \textbf{Fine-tuning.} The proposal trained a low-rank update $W_0+AB$ with $2KM$ parameters per block. We train the $M\times M$ update in the Slepian basis directly, which reaches the same regional operators with $M^2$ parameters. In addition, two new knots per level cover the unseen degrees, and the pointwise layers and the channel weights of the DISCO kernels are trained. This gives 1.69M trainable parameters.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\caption{Cost of the final model. WIND-S was trained again in the same session as SpherIDiff; WIND-M comes from an earlier session. Times are in minutes on one T4.}
+\label{tab:final-cost}
+\footnotesize
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{Pre-training} & \multicolumn{4}{c}{Fine-tuning (params: total, trained)} & \multicolumn{2}{c}{Eval. (min)} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-8} \cmidrule(lr){9-10}
+Cost & Params & s/step & Min & Total & Trained & s/step & Min & Global & Regional \\
+\midrule
+WIND-S & 3.01M & 0.112 & 46.7 & 3.01M & 3.01M & 0.030 & 2.7 & 15.0 & 5.5 \\
+WIND-M & 7.34M & 0.128 & 53.4 & 7.34M & 7.34M & 0.028 & 2.4 & 20.5 & 5.0 \\
+SpherIDiff (final) & 2.76M & 0.104 & 43.5 & 3.20M & 1.69M & 0.030 & 2.7 & 20.9 & 7.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{nRMSE of the final model. The best model value in each column is in bold.}
+\label{tab:final}
+\footnotesize
+\begin{tabular}{lrrrrrrr}
+\toprule
+nRMSE & Forecast & Sp. rec. & Sp. down. & Temp. rec. & Temp. down. & S-t down. & S-t rec. \\
+\midrule
+\multicolumn{8}{l}{\emph{Pre-training, global test year}} \\
+\quad WIND-S & 0.458 & 0.463 & 0.349 & 0.248 & 0.231 & 0.389 & 0.344 \\
+\quad WIND-M & \textbf{0.425} & \textbf{0.452} & \textbf{0.341} & \textbf{0.211} & \textbf{0.217} & \textbf{0.384} & \textbf{0.328} \\
+\quad SpherIDiff (final) & 0.457 & 0.487 & 0.392 & 0.263 & 0.255 & 0.427 & 0.387 \\
+\quad Task reference & -- & 0.983 & 0.579 & 0.271 & 0.270 & 0.592 & 0.982 \\
+\midrule
+\multicolumn{8}{l}{\emph{Fine-tuning, regional test year}} \\
+\quad WIND-S & 0.407 & 0.345 & 0.238 & 0.254 & 0.227 & 0.281 & 0.277 \\
+\quad WIND-M & \textbf{0.389} & \textbf{0.331} & \textbf{0.230} & \textbf{0.237} & \textbf{0.215} & \textbf{0.272} & \textbf{0.266} \\
+\quad SpherIDiff (final) & 0.408 & 0.360 & 0.248 & 0.263 & 0.229 & 0.292 & 0.292 \\
+\quad Task reference & -- & 0.956 & 0.319 & 0.271 & 0.225 & 0.354 & 0.953 \\
+\midrule
+\multicolumn{8}{l}{\emph{Zero-shot, regional test year}} \\
+\quad WIND-S & 1.536 & 1.238 & 0.872 & 1.122 & 0.621 & 0.927 & 1.095 \\
+\quad WIND-M & \textbf{1.385} & 1.280 & 0.884 & \textbf{0.594} & 0.587 & 0.930 & 1.031 \\
+\quad SpherIDiff (final) & 1.526 & \textbf{1.038} & \textbf{0.589} & 0.808 & \textbf{0.459} & \textbf{0.748} & \textbf{0.989} \\
+\quad Task reference & -- & 0.956 & 0.319 & 0.271 & 0.225 & 0.354 & 0.953 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Cost.} The final model has 0.92 times the parameters of WIND-S and takes 0.93 times its time per step, so pre-training is slightly shorter (43.5 against 46.7 minutes). The final evaluation is slower (20.9 against 15.0 minutes globally), because MMPS differentiates through the denoiser at every step. Fine-tuning trains 0.56 times as many parameters as WIND-S at the same time per step.
+
+\paragraph{Pre-training.} The global forecast ties WIND-S (0.457 against 0.458). On the six tasks, the final model is behind WIND-S by 0.015 to 0.043. Two-path pooling restored temporal reconstruction (0.332 in the Scale-Matched model, 0.263 now), which is better than the task reference but still behind WIND-S (0.248). The spatial tasks did not improve over the Scale-Matched model (0.487 and 0.392 against 0.474 and 0.390). WIND-M, with 2.7 times the parameters, is better than both small models in every column. The validation curves (Figure~\ref{fig:curves}, right) show the same pattern as in the first experiment: SpherIDiff leads early, and WIND-S passes it between 11,250 and 15,000 steps.
+
+\paragraph{Fine-tuning and transfer.} After fine-tuning, the regional forecast ties WIND-S (0.408 against 0.407), and the six tasks are behind by 0.002 to 0.015. Without fine-tuning, the final model is better than WIND-S on all six regional tasks, by 0.11 to 0.31, and ties it on the forecast. WIND-M is better than the final model in the zero-shot forecast and temporal reconstruction. All models remain worse than the task reference without fine-tuning, so zero-shot transfer is better relative to the baseline but not useful on its own.
+
+\section{Analysis}
+\label{sec:analysis}
+
+Each change can be read as the answer to one limitation.
+\begin{itemize}
+  \item \textbf{Band limit.} The rule of the proposal left a floor above the baseline. Least squares fits more coefficients on the same grid at no extra cost and lowered the floor from 0.274 to 0.101.
+  \item \textbf{Downsampling.} The cost came from applying every block to the full grid, not from the number of parameters. Running the blocks on coarser grids made the model 4.7 times faster.
+  \item \textbf{Noise level.} Spectral and pointwise operations cannot easily tell how noisy a frame is, so giving the noise level directly helped the forecast.
+  \item \textbf{Local operator.} Spectral operators are global. A small convolution with a fixed physical radius added local detail and gave the largest gain on the spatial tasks.
+  \item \textbf{Channel mixing.} Mixing variables separately for each scale matches the form of the best linear denoiser and improved the tasks and the regional results with fewer parameters.
+  \item \textbf{Complete noise.} A band-limited target builds the floor into every prediction. Training on the raw data removed it and improved the forecast and the temporal tasks.
+  \item \textbf{Skip before the block.} The models learn the large scales first and the small scales slowly (Figure~\ref{fig:curves}). In the pooled models, the finest decoder block received only the unpooled coarse features, which contain no detail finer than the coarser band limit, and the encoder features were added after the block. The fine detail therefore bypassed every nonlinear stage of the decoder, which strengthened this bias towards large scales. Adding the skip before the block lets its spectral, local and nonlinear stages work on the fine detail together with the coarse context, where most of the remaining error lies.
+  \item \textbf{Placement by level.} The temporal attention per point cost most on the finest level, so it was moved to the middle level (four times fewer points), and the attention over all points and frames was kept on the coarsest level, where 640 tokens are affordable. The DISCO convolution stayed on the finest level, the only level fine enough for its kernel. This cut the time per step by 41\% and tied the forecast. Because pooling still discarded all detail above the coarser band limit, the frames could no longer exchange fine detail, and temporal reconstruction became worse (0.263 to 0.332).
+  \item \textbf{Two-path pooling.} The local path carries the fine detail to the coarser levels as channels. Temporal reconstruction returned to 0.263, while the removal of redundant stages kept the step time below that of WIND-S.
+\end{itemize}
+Two observations remain open. The spatial tasks have stayed behind WIND-S since the Scale-Matched model (spatial downsampling 0.390 and 0.392 against 0.349). The zero-shot advantage on the forecast, large in the first model (0.798 against 1.356), was lost during development, although the advantage on the zero-shot tasks remains.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+Starting from the formulation of the proposal, a series of amendments turned SpherIDiff from a model that was behind the baseline and several times slower into one that matches WIND-S on the forecast, globally and regionally, with fewer parameters, slightly less training time per step, and about half as many trained parameters in fine-tuning. On the first part of the research question, the answer is therefore positive for forecasting but not yet for the reconstruction tasks, where the model remains behind by 0.002 to 0.043. On the second part, Slepian fine-tuning reaches the accuracy of full fine-tuning of WIND-S on the forecast, and the zero-shot results transfer better than the baseline on every reconstruction task.
+
+\section{Limitations}
+\label{sec:limitations}
+
+Every result comes from one seed, so differences below about 0.01 are not conclusive, and the forecast results of the final model are ties. The experiments use one coarse global resolution, models of about 3M parameters and one region from the same dataset; the larger configurations, the 1.5-degree global grid and the transfer to other datasets planned in the proposal were not run. Accuracy is reported as nRMSE only. The first experiment fine-tuned from the 22,500-step checkpoints of its 45,000-step runs. The 25,000-step budget is close to, but not at, convergence for both models.
+
+\begin{thebibliography}{9}
+
+\bibitem[Aich et~al.(2026)]{aich2026wind}
+Michael Aich, Andreas F{\"u}rst, Florian Sestak, Carlos Ruiz-Gonzalez, Niklas Boers, and Johannes Brandstetter.
+\newblock WIND: Weather inverse diffusion for zero-shot atmospheric modeling.
+\newblock \emph{arXiv preprint arXiv:2602.03924}, 2026.
+
+\bibitem[Bao et~al.(2023)]{bao2023all}
+Fan Bao, Shen Nie, Kaiwen Xue, Yue Cao, Chongxuan Li, Hang Su, and Jun Zhu.
+\newblock All are worth words: A ViT backbone for diffusion models.
+\newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition}, pages 22669--22679, 2023.
+
+\bibitem[Ho et~al.(2020)]{ho2020denoising}
+Jonathan Ho, Ajay Jain, and Pieter Abbeel.
+\newblock Denoising diffusion probabilistic models.
+\newblock In \emph{Advances in Neural Information Processing Systems}, volume~33, 2020.
+
+\bibitem[Ocampo et~al.(2023)]{ocampo2023scalable}
+Jeremy Ocampo, Matthew Price, and Jason McEwen.
+\newblock Scalable and equivariant spherical CNNs by discrete-continuous (DISCO) convolutions.
+\newblock In \emph{International Conference on Learning Representations}, 2023.
+
+\bibitem[Rozet et~al.(2024)]{rozet2024learning}
+Fran{\c{c}}ois Rozet, G{\'e}r{\^o}me Andry, Fran{\c{c}}ois Lanusse, and Gilles Louppe.
+\newblock Learning diffusion priors from observations by expectation maximization.
+\newblock In \emph{Advances in Neural Information Processing Systems}, volume~37, 2024.
+
+\bibitem[Simons et~al.(2006)]{simons2006spatiospectral}
+Frederik J. Simons, F. A. Dahlen, and Mark A. Wieczorek.
+\newblock Spatiospectral concentration on a sphere.
+\newblock \emph{SIAM Review}, 2006.
+
+\bibitem[Song et~al.(2021)]{song2021denoising}
+Jiaming Song, Chenlin Meng, and Stefano Ermon.
+\newblock Denoising diffusion implicit models.
+\newblock In \emph{International Conference on Learning Representations}, 2021.
+
+\end{thebibliography}
+
+\end{document}
