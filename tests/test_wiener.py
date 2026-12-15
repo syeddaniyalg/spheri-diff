@@ -76,17 +76,32 @@ def test_the_markov_covariance_follows_the_propagator():
     assert torch.allclose(covariance[CHANNELS : 2 * CHANNELS, :CHANNELS], step[0] @ state[0], atol=1e-6)
 
 
-def test_the_kronecker_solve_matches_the_dense_posterior_mean():
+def test_the_kronecker_solves_match_the_dense_posterior_mean():
     generator = torch.Generator().manual_seed(2)
     time, channel = random_covariance(1, FRAMES, generator), random_covariance(1, CHANNELS, generator)
-    blocks = KroneckerBlocks(torch.tensor([[0, 1, -1]]), time, channel).double()
-    centred = torch.randn(2, 2, FRAMES * CHANNELS, generator=generator, dtype=torch.float64)
-    alpha = torch.rand(2, FRAMES, generator=generator, dtype=torch.float64) + 0.2
-    ratio = torch.rand(2, FRAMES, generator=generator, dtype=torch.float64)
+    blocks = KroneckerBlocks(torch.tensor([[0, 1, -1]]), time, channel, 1e-4).double()
+    centred = torch.randn(3, 2, FRAMES * CHANNELS, generator=generator, dtype=torch.float64)
+    alpha = torch.rand(3, FRAMES, generator=generator, dtype=torch.float64) + 0.2
+    level_ratio = torch.tensor([0.3, 2.0, 0.7], dtype=torch.float64)
+    ratio = torch.stack([level_ratio[0].expand(FRAMES), torch.cat([torch.tensor([1e-4]), level_ratio[1].expand(FRAMES - 1)]), torch.rand(FRAMES, generator=generator, dtype=torch.float64)])
+    shared, forecast = torch.tensor([True, False, False]), torch.tensor([False, True, False])
+    patterns = [("shared", shared, level_ratio), ("forecast", forecast, level_ratio)]
     covariance = torch.kron(time[0], channel[0])
     scaled = centred / alpha.repeat_interleave(CHANNELS, 1)[:, None]
     expected = exact_mean(scaled, ratio.repeat_interleave(CHANNELS, 1), covariance[None])
-    assert torch.allclose(blocks(centred, alpha, ratio), expected, rtol=1e-4, atol=1e-5)
+    assert torch.allclose(blocks(centred, alpha, ratio, patterns, True), expected, rtol=1e-4, atol=1e-5)
+
+
+def test_training_validation_and_sampling_levels_never_need_the_direct_solve():
+    generator = torch.Generator().manual_seed(6)
+    grid = make_grid(16, 32)
+    prior = GaussianPrior(synthetic_arrays(grid, generator), SphericalTransform(grid, DEGREES, "least_squares"), FRAMES, CHANNELS)
+    forecast = torch.full((4, FRAMES), 0.6)
+    forecast[:, 0] = 0.0
+    for levels in [shared_levels(64, FRAMES, "cpu", generator), torch.full((4, FRAMES), 0.3), forecast]:
+        _, ratio = prior.frame_terms(levels)
+        patterns = prior.patterns(levels, ratio)
+        assert torch.all(patterns[0][1] | patterns[1][1])
 
 
 def synthetic_arrays(grid, generator):
@@ -145,3 +160,18 @@ def test_the_guidance_covariance_can_be_set_to_the_identity():
     default = build_process("complete", "identity", grid, sphere)
     assert isinstance(identity.guidance_covariance("cpu"), IdentityCovariance)
     assert not isinstance(default.guidance_covariance("cpu"), IdentityCovariance)
+
+
+def test_the_forward_pass_uses_no_matrix_factorisation_for_the_sampler_patterns(monkeypatch):
+    generator = torch.Generator().manual_seed(7)
+    grid = make_grid(16, 32)
+    prior = GaussianPrior(synthetic_arrays(grid, generator), SphericalTransform(grid, DEGREES, "least_squares"), FRAMES, CHANNELS)
+
+    def refuse(*arguments, **settings):
+        raise AssertionError("a matrix factorisation ran in the forward pass")
+
+    for name in ("cholesky", "eigh", "inv", "solve", "solve_triangular"):
+        monkeypatch.setattr(torch.linalg, name, refuse)
+    monkeypatch.setattr(torch, "cholesky_solve", refuse)
+    noisy = torch.randn(64, FRAMES, CHANNELS, 16, 32, generator=generator)
+    assert prior(noisy, shared_levels(64, FRAMES, "cpu", generator)).shape == noisy.shape

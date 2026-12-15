@@ -100,12 +100,10 @@ class MarkovBlocks(nn.Module):
         return torch.einsum("gnr,bgr->bgn", getattr(self, f"{name}_smoothed"), projected)
 
     def direct_mean(self, scaled, entry_ratio):
-        means = []
-        for sample, ratio in zip(scaled, entry_ratio):
-            system = self.covariance + torch.diag_embed(ratio).expand_as(self.covariance)
-            solved = torch.cholesky_solve(sample[..., None], torch.linalg.cholesky(system))[..., 0]
-            means.append(torch.einsum("gnm,gm->gn", self.covariance, solved))
-        return torch.stack(means)
+        covariance = self.covariance.cpu().double()
+        system = covariance[None] + torch.diag_embed(entry_ratio.cpu().double())[:, None]
+        solved = torch.cholesky_solve(scaled.cpu().double()[..., None], torch.linalg.cholesky(system))[..., 0]
+        return torch.einsum("gnm,bgm->bgn", covariance, solved).to(scaled)
 
     def forward(self, centred, entry_alpha, entry_ratio, patterns, direct):
         members = self.index.shape[1]
@@ -123,26 +121,53 @@ class MarkovBlocks(nn.Module):
 
 
 class KroneckerBlocks(nn.Module):
-    def __init__(self, index, time, channel):
+    def __init__(self, index, time, channel, clean_ratio):
         super().__init__()
-        values, vectors = torch.linalg.eigh(clamp_spectrum(channel.double()))
+        weights, rotation = torch.linalg.eigh(clamp_spectrum(channel.double()))
+        prior = weights[..., None, None] * clamp_spectrum(time.double())[:, None]
+        frames = time.shape[-1]
         self.register_buffer("index", index.long(), persistent=False)
         self.register_buffer("modes", index[index >= 0].long(), persistent=False)
         self.register_buffer("positions", torch.nonzero(index.reshape(-1) >= 0)[:, 0], persistent=False)
-        self.register_buffer("time", clamp_spectrum(time.double()).float(), persistent=False)
-        self.register_buffer("rotation", vectors.float(), persistent=False)
-        self.register_buffer("weights", values.float(), persistent=False)
+        self.register_buffer("rotation", rotation.float(), persistent=False)
+        self.register_buffer("prior", prior.float(), persistent=False)
+        clean_frames = torch.arange(frames) == 0
+        for name, clean in [("shared", torch.zeros_like(clean_frames)), ("forecast", clean_frames)]:
+            basis, values, smoothed = pencil(prior, clean, clean_ratio)
+            self.register_buffer(f"{name}_basis", basis.float(), persistent=False)
+            self.register_buffer(f"{name}_values", values.float(), persistent=False)
+            self.register_buffer(f"{name}_smoothed", smoothed.float(), persistent=False)
 
-    def forward(self, centred, frame_alpha, frame_ratio):
+    def rotated(self, centred, frame_alpha):
         batch, frames = frame_alpha.shape
         padded = torch.cat([centred, centred.new_zeros(batch, 1, centred.shape[-1])], dim=1)
         values = padded[:, self.index].unflatten(-1, (frames, -1)) / frame_alpha[:, None, None, :, None]
-        rotated = torch.einsum("bdwtc,dck->bdktw", values, self.rotation)
-        prior = self.weights[..., None, None] * self.time[:, None]
-        system = prior[None] + torch.diag_embed(frame_ratio)[:, None, None]
-        solved = torch.cholesky_solve(rotated, torch.linalg.cholesky(system))
-        estimate = torch.einsum("dkts,bdksw->bdwtk", prior, solved)
-        estimate = torch.einsum("bdwtk,dck->bdwtc", estimate, self.rotation).flatten(-2).flatten(1, 2)
+        return torch.einsum("bdwtc,dck->bdktw", values, self.rotation)
+
+    def pattern_mean(self, rotated, ratio, name):
+        basis, values = getattr(self, f"{name}_basis"), getattr(self, f"{name}_values")
+        projected = torch.einsum("dkts,bdktw->bdksw", basis, rotated)
+        projected = projected / (1.0 + ratio[:, None, None, None, None] * values[None, ..., None])
+        return torch.einsum("dkts,bdksw->bdktw", getattr(self, f"{name}_smoothed"), projected)
+
+    def direct_mean(self, rotated, frame_ratio):
+        prior = self.prior.cpu().double()
+        system = prior[None] + torch.diag_embed(frame_ratio.cpu().double())[:, None, None]
+        solved = torch.cholesky_solve(rotated.cpu().double(), torch.linalg.cholesky(system))
+        return torch.einsum("dkts,bdksw->bdktw", prior, solved).to(rotated)
+
+    def forward(self, centred, frame_alpha, frame_ratio, patterns, direct):
+        rotated = self.rotated(centred, frame_alpha)
+        (_, shared, shared_ratio), (_, _, forecast_ratio) = patterns
+        estimate = torch.where(
+            shared[:, None, None, None, None],
+            self.pattern_mean(rotated, shared_ratio, "shared"),
+            self.pattern_mean(rotated, forecast_ratio, "forecast"),
+        )
+        if direct:
+            other = ~(patterns[0][1] | patterns[1][1])
+            estimate[other] = self.direct_mean(rotated[other], frame_ratio[other])
+        estimate = torch.einsum("bdktw,dck->bdwtc", estimate, self.rotation).flatten(-2).flatten(1, 2)
         return estimate[:, self.positions]
 
 
@@ -159,7 +184,7 @@ class GaussianPrior(nn.Module):
             self.register_buffer(name, torch.as_tensor(np.asarray(arrays[name]), dtype=torch.float32), persistent=False)
         clean_ratio = float(self.frame_terms(torch.tensor([CLEAN_LEVEL]))[1])
         self.markov = nn.ModuleList(markov_blocks(arrays, frames, channels, clean_ratio))
-        self.kronecker = kronecker_blocks(arrays)
+        self.kronecker = kronecker_blocks(arrays, clean_ratio)
 
     def frame_terms(self, levels):
         alpha, sigma = self.schedule(levels.float())
@@ -178,11 +203,11 @@ class GaussianPrior(nn.Module):
         centred = vectors - entry_alpha[:, None, :] * self.mean
         estimate = self.mean.expand(batch, -1, -1).clone()
         patterns = self.patterns(levels, ratio)
-        direct = bool((~(patterns[0][1] | patterns[1][1])).any()) if len(self.markov) else False
+        direct = bool((~(patterns[0][1] | patterns[1][1])).any())
         for blocks in self.markov:
             estimate[:, blocks.index] += blocks(centred, entry_alpha, entry_ratio, patterns, direct)
         if self.kronecker is not None:
-            estimate[:, self.kronecker.modes] += self.kronecker(centred, alpha, ratio)
+            estimate[:, self.kronecker.modes] += self.kronecker(centred, alpha, ratio, patterns, direct)
         return estimate
 
     def above_band(self, fields, coefficients, levels):
@@ -213,10 +238,10 @@ def markov_blocks(arrays, frames, channels, clean_ratio):
     ]
 
 
-def kronecker_blocks(arrays):
+def kronecker_blocks(arrays, clean_ratio):
     if "kron_index" not in arrays or not np.asarray(arrays["kron_index"]).size:
         return None
-    return KroneckerBlocks(*(torch.as_tensor(np.asarray(arrays[name])) for name in KRONECKER_ARRAYS))
+    return KroneckerBlocks(*(torch.as_tensor(np.asarray(arrays[name])) for name in KRONECKER_ARRAYS), clean_ratio)
 
 
 def load_prior(path, transform, frames, channels):

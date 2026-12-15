@@ -108,13 +108,13 @@ def fit_kronecker(covariance, frames, channels):
 
 def prior_arrays(moments, frames, channels):
     residual_mean, residual_variance = moments.residual_moments()
-    arrays = {"mean": moments.mean(), "residual_mean": residual_mean, "residual_variance": residual_variance}
+    arrays = {"mean": moments.mean().cpu(), "residual_mean": residual_mean.cpu(), "residual_variance": residual_variance.cpu()}
     for name, index in tqdm(moments.groups.items(), desc="markov blocks"):
-        state, step = fit_markov(moments.group_covariance(name), frames, channels)
-        arrays.update({f"{name}_index": index, f"{name}_state": state, f"{name}_step": step})
+        state, step = fit_markov(moments.group_covariance(name).cpu(), frames, channels)
+        arrays.update({f"{name}_index": index.cpu(), f"{name}_state": state, f"{name}_step": step})
     if moments.table.numel():
-        time, channel = fit_kronecker(moments.degree_covariance(), frames, channels)
-        arrays.update({"kron_index": moments.table, "kron_time": time, "kron_channel": channel})
+        time, channel = fit_kronecker(moments.degree_covariance().cpu(), frames, channels)
+        arrays.update({"kron_index": moments.table.cpu(), "kron_time": time, "kron_channel": channel})
     return {name: value.cpu().numpy() for name, value in arrays.items()}
 
 
