@@ -42,6 +42,7 @@ WIND_25K_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_wind_25k.ipynb"
 SCALE_MATCHED_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_scale_matched.ipynb"
 SCALE_MATCHED_V3_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_scale_matched_v3.ipynb"
 WIENER_NOTEBOOK = PROJECT_ROOT / "notebooks" / "kaggle_pilot_wiener.ipynb"
+WIENER_COLAB_NOTEBOOK = PROJECT_ROOT / "notebooks" / "colab_pilot_wiener.ipynb"
 RANK_NOTEBOOK = PROJECT_ROOT / "notebooks" / "colab_pilot_l31_rank128.ipynb"
 NOTEBOOKS = [
     NOTEBOOK,
@@ -470,3 +471,12 @@ def test_wiener_notebook_runs_both_sizes_at_both_budgets_and_wind_s_at_the_short
         assert (finetuning.data, finetuning.train) == ("era5_1p5deg_south_asia", "finetune")
         assert finetuning.pretrained == f"pilot_{variant}/ema_weights.pt"
         assert finetuning.adaptation == ("full" if variant.startswith("wind") else "delta_and_pointwise")
+
+
+def test_wiener_colab_notebook_runs_all_five_runs_on_one_gpu_and_skips_finished_jobs():
+    source = notebook_source(WIENER_COLAB_NOTEBOOK)
+    assert 'VARIANTS = ["wiener_small_25k", "wiener_wide_25k", "wind_s_12k5", "wiener_wide_12k5", "wiener_small_12k5"]' in source
+    assert "place_queues([(0, JOBS)], 1)" in source and "if not finished(job)" in source
+    assert "google.colab" in source and "/kaggle" not in source and "kagglehub" in source
+    assert "gaussian_prior.py" in source and "wiener_budget_results.zip" in source
+    assert '"final.pt"' in source and '"final_evaluation.json"' in source
